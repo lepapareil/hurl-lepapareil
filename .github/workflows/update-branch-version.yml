@@ -81,7 +81,9 @@ jobs:
           done
 
       - name: Cargo lock update
-        run: cargo update hurl hurlfmt hurl_core hurlui_core hurlui
+        run: |
+          cargo update hurl hurlfmt hurl_core
+          cargo update --manifest-path packages/hurlui/Cargo.toml hurlui hurlui_core
 
       - name: Update man
         run: |

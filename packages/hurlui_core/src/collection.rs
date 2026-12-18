@@ -564,6 +564,30 @@ pub fn environments(config_dir: &Path, collection: &str) -> Vec<Environment> {
 /// which is already used (also when it only differs by case: the file would
 /// be the same on Windows and macOS).
 pub fn create_environment(config_dir: &Path, collection: &str, name: &str) -> Result<(), String> {
+    create_with_variables(config_dir, collection, name, &[])
+}
+
+/// Copy public variables only. Secrets are scoped to their original environment.
+pub fn duplicate_environment(
+    config_dir: &Path,
+    collection: &str,
+    source: &str,
+    name: &str,
+) -> Result<(), String> {
+    let mut env = environments(config_dir, collection)
+        .into_iter()
+        .find(|env| env.name == source)
+        .ok_or("Source environment unavailable")?;
+    env.variables.retain(|v| !v.secret);
+    create_with_variables(config_dir, collection, name, &env.variables)
+}
+
+fn create_with_variables(
+    config_dir: &Path,
+    collection: &str,
+    name: &str,
+    variables: &[Variable],
+) -> Result<(), String> {
     check_name(name)?;
     let exists = environment_path(collection, name).exists()
         || environments(config_dir, collection)
@@ -572,7 +596,7 @@ pub fn create_environment(config_dir: &Path, collection: &str, name: &str) -> Re
     if exists {
         return Err(format!("environment {name} already exists"));
     }
-    save_environment(config_dir, collection, name, &[])
+    save_environment(config_dir, collection, name, variables)
 }
 
 pub fn save_environment(
@@ -746,6 +770,88 @@ pub fn rename_path(path: &str, name: &str) -> Result<String, String> {
     Ok(display(&to))
 }
 
+/// Check each component below the collection root without following links.
+pub fn check_collection_path(root: &Path, path: &Path) -> Result<(), String> {
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| "Path outside collection")?;
+    let mut current = root.to_owned();
+    for (depth, component) in relative.components().enumerate() {
+        let std::path::Component::Normal(name) = component else {
+            return Err("Invalid collection path".into());
+        };
+        current.push(name);
+        let meta = fs::symlink_metadata(&current).map_err(|e| io_err(&current, e))?;
+        if is_ignored_name(&name.to_string_lossy())
+            || depth > MAX_DEPTH
+            || !(meta.is_dir() && depth < MAX_DEPTH || meta.is_file() && is_hurl(&current))
+        {
+            return Err(format!(
+                "Not a collection file or folder: {}",
+                current.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn move_without_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(Into::into)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        match fs::symlink_metadata(to) {
+            Ok(_) => Err(std::io::ErrorKind::AlreadyExists.into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::rename(from, to),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// Move a Hurl file with its sidecar or an entire subdirectory within a collection.
+pub fn move_path(root: &str, path: &str, destination: &str) -> Result<String, String> {
+    let from = Path::new(path);
+    let folder = Path::new(destination);
+    let root = Path::new(root);
+    check_collection_path(root, from)?;
+    check_collection_path(root, folder)?;
+    if from == root || folder.starts_with(from) {
+        return Err("Cannot move a folder into itself or its descendants".into());
+    }
+    let file = from.is_file();
+    let to = new_child(destination, &file_name(from))?;
+    let ensure_free = |p: &Path| match fs::symlink_metadata(p) {
+        Ok(_) => Err(format!("{} already exists", p.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io_err(p, e)),
+    };
+    ensure_free(&to)?;
+    let options = options_path(path);
+    let target = options_path(&display(&to));
+    let sidecar = if file {
+        ensure_free(&target)?;
+        match fs::symlink_metadata(&options) {
+            Ok(meta) if meta.is_file() => true,
+            Ok(_) => return Err(format!("{} is not a regular file", options.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(io_err(&options, e)),
+        }
+    } else {
+        false
+    };
+    move_without_replace(from, &to).map_err(|e| io_err(from, e))?;
+    if sidecar && let Err(error) = move_without_replace(&options, &target) {
+        let error = io_err(&options, error);
+        move_without_replace(&to, from)
+            .map_err(|e| format!("{error}; cannot undo move: {}", io_err(&to, e)))?;
+        return Err(error);
+    }
+    Ok(display(&to))
+}
+
 pub fn clone_file(path: &str, name: &str) -> Result<String, String> {
     let from = Path::new(path);
     if !from.is_file() {
@@ -855,6 +961,57 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn reject_linked_collection_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = create_folder(&display(dir.path()), "root").unwrap();
+        let folder = create_folder(&root, "target-folder").unwrap();
+        let link = Path::new(&root).join("alias");
+        std::os::unix::fs::symlink(&folder, &link).unwrap();
+        let file = create_file(&root, "request", None).unwrap();
+        assert!(move_path(&root, &file, &display(&link)).is_err());
+        assert!(Path::new(&file).exists());
+        let other = create_file(&folder, "outside", None).unwrap();
+        assert!(check_collection_path(Path::new(&root), &link.join("outside.hurl")).is_err());
+        std::os::unix::fs::symlink(other, Path::new(&folder).join("request.hurl")).unwrap();
+        assert!(move_path(&root, &file, &folder).is_err());
+    }
+
+    #[test]
+    fn move_collection_items_without_overwriting_options() {
+        let dir = temp_dir("moves");
+        let root = create_folder(&display(&dir), "api").unwrap();
+        let folder = create_folder(&root, "users").unwrap();
+        let nested = create_folder(&folder, "nested").unwrap();
+        let other = create_folder(&root, "other").unwrap();
+        let file = create_file(&root, "list", None).unwrap();
+        fs::write(options_path(&file), "verbose").unwrap();
+        assert!(move_path(&root, &root, &other).is_err());
+        assert!(move_path(&root, &folder, &nested).is_err());
+        assert!(move_path(&root, &file, &display(&dir)).is_err());
+        assert!(move_path(&root, &file, &root).is_err());
+        let collision = Path::new(&folder).join("list.hurl.options");
+        fs::write(&collision, "protected").unwrap();
+        assert!(move_path(&root, &file, &folder).is_err());
+        assert_eq!(fs::read_to_string(&collision).unwrap(), "protected");
+        fs::remove_file(collision).unwrap();
+        fs::write(options_path(&folder), "location").unwrap();
+        let moved = move_path(&root, &file, &folder).unwrap();
+        assert!(!options_path(&file).exists());
+        assert_eq!(fs::read_to_string(options_path(&moved)).unwrap(), "verbose");
+        let duplicate = create_file(&root, "list", None).unwrap();
+        assert!(move_path(&root, &duplicate, &folder).is_err());
+        let moved = move_path(&root, &folder, &other).unwrap();
+        assert!(Path::new(&moved).join("list.hurl").is_file());
+        assert!(Path::new(&moved).join("nested").is_dir());
+        assert_eq!(
+            fs::read_to_string(options_path(&moved)).unwrap(),
+            "location"
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1214,6 +1371,14 @@ mod tests {
         );
         assert_eq!(store::secrets(&config, &col, "local").len(), 1);
         create_environment(&config, &col, "staging").unwrap();
+        assert!(duplicate_environment(&config, &col, "local", "STAGING").is_err());
+        delete_environment(&config, &col, "staging").unwrap();
+        duplicate_environment(&config, &col, "local", "staging").unwrap();
+        assert_eq!(
+            fs::read_to_string(environment_path(&col, "staging")).unwrap(),
+            env_text
+        );
+        assert!(store::secrets(&config, &col, "staging").is_empty());
         delete_environment(&config, &col, "staging").unwrap();
 
         let scanned = scan(&config, &col, &mut ScanCache::default()).unwrap();

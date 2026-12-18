@@ -65,12 +65,12 @@ git.exe clone https://github.com/Orange-OpenSource/hurl.git
 
 ```pwsh
 cd c:\hurl
+.\bin\install_rust.ps1
 .\bin\install_prerequisites_windows.ps1
 .\bin\release\release.ps1 --workspace
 ```
 
-`--workspace` builds Hurl UI (`hurlui.exe`) along with `hurl.exe` and `hurlfmt.exe`: [Node.js](https://nodejs.org) is
-needed to build its frontend. The packages below need the three binaries.
+The root workspace and the packages below contain only the CLI tools `hurl.exe` and `hurlfmt.exe`.
 
 # Create a simple zip package
 
@@ -85,4 +85,17 @@ cd c:\hurl
 cd c:\hurl
 .\bin\release\create_windows64_installer.ps1
 ```
+
+# Build and package Hurl UI separately
+
+```pwsh
+cd c:\hurl
+.\bin\install_rust.ps1 hurlui
+cargo build --release --locked --manifest-path packages/hurlui/Cargo.toml
+.\bin\release\create_windows64_hurlui_packages.ps1
+```
+
+The ZIP and per-user installer in `packages\hurlui\target\upload` do not bundle
+the CLI tools. Install Hurl separately and put it on `PATH` or select `hurl.exe`
+in Preferences. Uninstalling Hurl UI does not remove the CLI.
 

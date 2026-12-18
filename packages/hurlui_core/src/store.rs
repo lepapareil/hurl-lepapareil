@@ -42,7 +42,7 @@ fn read_json(path: &Path) -> Result<Option<Value>, String> {
 /// Creates the configuration directory when it does not exist: it holds the
 /// secrets, so it is only made accessible to the current user. An existing
 /// directory is left as it is.
-fn create_config_dir(dir: &Path) -> io::Result<()> {
+pub fn create_config_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;

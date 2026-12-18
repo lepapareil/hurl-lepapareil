@@ -124,7 +124,12 @@ class CargoLock:
 
     def update(self) -> CargoLockUpdate:
         """Updates this lock file and return a `CargoLockUpdate` instance"""
-        subprocess.run(["cargo", "update"], check=True, capture_output=True)
+        subprocess.run(
+            ["cargo", "update"],
+            cwd=self.lock_file.parent,
+            check=True,
+            capture_output=True,
+        )
         updated_lock = CargoLock(lock_file=self.lock_file)
         current_pkgs = {c.name: c for c in self.packages}
         updated_pkgs = {c.name: c for c in updated_lock.packages}
@@ -279,11 +284,21 @@ def update_local_crates(
         sys.exit(updated_count)
 
     # Update all dependencies (direct and transitives) if only minor, update changes.
-    lock = CargoLock(lock_file=Path("Cargo.lock"))
+    lock_files = {Path("Cargo.lock")}
+    for local_crate in local_crates:
+        lock_file = local_crate.toml_file.with_name("Cargo.lock")
+        if lock_file.is_file():
+            lock_files.add(lock_file)
+    for lock_file in sorted(lock_files):
+        update_lock(lock_file, token)
+
+
+def update_lock(lock_file: Path, token: str | None):
+    lock = CargoLock(lock_file=lock_file)
     updated_lock = lock.update()
 
     print("\n--------------------------------------------------------")
-    print("### Crates updated for *Cargo.lock*\n")
+    print(f"### Crates updated for *{lock_file}*\n")
     for update in updated_lock.updated:
         crate = update.crate
         actual_version = update.old_version
@@ -295,14 +310,14 @@ def update_local_crates(
         print_release_note(crate=crate, version=last_version, token=token)
 
     print("\n--------------------------------------------------------")
-    print("### Crates added for *Cargo.lock*\n")
+    print(f"### Crates added for *{lock_file}*\n")
     for crate in updated_lock.added:
         crate.fetch_info()
         print(f"- {crate.name} {crate.version} {Color.BLUE}added{Color.RESET}")
         print_release_note(crate=crate, version=crate.version, token=token)
 
     print("\n--------------------------------------------------------")
-    print("### Crates removed for *Cargo.lock*\n")
+    print(f"### Crates removed for *{lock_file}*\n")
     for crate in updated_lock.removed:
         crate.fetch_info()
         print(f"- {crate.name} {crate.version} {Color.GREY}removed{Color.RESET}")

@@ -15,9 +15,7 @@
  * limitations under the License.
  *
  */
-//! Core of Hurl UI, independent from Tauri so that it can be unit tested and
-//! driven either by the desktop shell (`packages/hurlui`) or by the development
-//! bridge (`examples/dev_bridge.rs`).
+//! Core of Hurl UI, independent of the desktop renderer.
 
 pub mod api;
 pub mod collection;

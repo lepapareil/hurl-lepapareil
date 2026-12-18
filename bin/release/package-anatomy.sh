@@ -247,7 +247,7 @@ function tree_file(){
         fi
         raw_tree=$(tree_tar_gz "${file}")
     elif [[ ${file} =~ \.exe$ ]] ; then
-        if ! (7z l "${file}" 2>/dev/null | grep "Type = Nsis" >/dev/null 2>&1 ) ; then
+        if ! (7z l -tNsis "${file}" 2>/dev/null | grep "Type = Nsis" >/dev/null 2>&1 ) ; then
             log_error "package integrity" "${file} exe package is not a valid nsis installer"
             return 1
         fi
@@ -278,8 +278,8 @@ function tree_tar_gz(){
 
 function tree_nsis(){
     file="$1"
-    raw_tree=$(7z l -ba "${file}" | sed "s/^ /---------- --:--:--/" | tr -s ' ' | rev | cut --delimiter " " --field 1,2 | rev | sed "s/^/------- --- /g")
-    dirs=$(echo "${raw_tree}" | grep "/" | rev | cut --delimiter "/" --field 2- | cut --delimiter " " --field 1 | rev | sort -u)
+    raw_tree=$(7z l -tNsis -ba "${file}" | sed "s/^ /---------- --:--:--/" | tr -s ' ' | rev | cut --delimiter " " --field 1,2 | rev | sed "s/^/------- --- /g")
+    dirs=$(echo "${raw_tree}" | sed -n '/\//p' | rev | cut --delimiter "/" --field 2- | cut --delimiter " " --field 1 | rev | sort -u)
     for dir in ${dirs} ; do
         echo "------- --- 0 ${dir}/"
     done

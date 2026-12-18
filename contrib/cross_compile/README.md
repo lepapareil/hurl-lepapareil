@@ -60,9 +60,8 @@ bin/install_rust.sh
 bin/release/release.sh
 ```
 
-This builds `hurl` and `hurlfmt`. The tarball below also needs Hurl UI (`hurlui`), built by
-`bin/release/release.sh --workspace`: cross compiling it needs Node.js and the arm64 libraries of
-`bin/install_prerequisites_hurlui_ubuntu.sh`, and has not been tried.
+This builds `hurl` and `hurlfmt`. The CLI tarball does not need any GUI libraries.
+[Hurl UI](../../packages/hurlui/README.md) is built and distributed separately.
 
 ## Create generic arm64 linux tarball
 
@@ -77,7 +76,7 @@ bin/release/create_tarball.sh linux
 
 ```
 bin/release/install_generic_linux_package.sh
-export PATH="/tmp/hurl-generic-linux:${PATH}"
+export PATH="/tmp/hurl-generic-linux/bin:${PATH}"
 bin/activate_python3_venv.sh
 export PATH=/tmp/hurl-python3-venv/bin:$PATH
 bin/test/test_prerequisites.sh

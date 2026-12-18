@@ -259,12 +259,14 @@ fn runs_a_file_and_reports_entries() {
         result.get("cookies").is_none(),
         "nothing reads the cookies of the report"
     );
-    let keys: Vec<&str> = result
+    let mut keys: Vec<&str> = result
         .as_object()
         .unwrap()
         .keys()
         .map(String::as_str)
         .collect();
+    // GPUI enables serde_json's preserve_order when both packages are built.
+    keys.sort_unstable();
     assert_eq!(
         keys,
         [
@@ -416,6 +418,23 @@ fn reports_syntax_and_runtime_errors() {
             .unwrap()
             .contains("Undefined variable")
     );
+}
+
+#[test]
+fn cancels_before_the_worker_starts() {
+    let Some(fx) = fixture("queued") else { return };
+    let execute = fx.ctx.prepare_run(runner::RunRequest {
+        run_id: "queued".into(),
+        file: fx.file("queued", "GET {{base_url}}/user\nHTTP 200\n"),
+        collection: fx.collection.clone(),
+        ..Default::default()
+    });
+    assert!(fx.ctx.cancel("queued"));
+    let report = execute().unwrap();
+    assert_eq!(report["cancelled"], true);
+    assert_eq!(report["success"], false);
+    assert_eq!(report["exitCode"], Value::Null);
+    assert!(!fx.ctx.cancel("queued"));
 }
 
 #[test]

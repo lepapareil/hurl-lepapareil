@@ -69,17 +69,35 @@ pub struct RunRequest {
 
 /// Cancellation flags of the runs in progress.
 #[derive(Default)]
-pub struct Runs(Mutex<HashMap<String, Arc<AtomicBool>>>);
+pub struct Runs(Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>);
+
+pub(crate) struct Registration {
+    id: String,
+    runs: Runs,
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        let mut runs = self.runs.0.lock().unwrap();
+        if runs
+            .get(&self.id)
+            .is_some_and(|flag| Arc::ptr_eq(flag, &self.flag))
+        {
+            runs.remove(&self.id);
+        }
+    }
+}
 
 impl Runs {
-    fn register(&self, id: &str) -> Arc<AtomicBool> {
+    pub(crate) fn register(&self, id: &str) -> Registration {
         let flag = Arc::new(AtomicBool::new(false));
         self.0.lock().unwrap().insert(id.to_string(), flag.clone());
-        flag
-    }
-
-    fn unregister(&self, id: &str) {
-        self.0.lock().unwrap().remove(id);
+        Registration {
+            id: id.to_owned(),
+            runs: Runs(self.0.clone()),
+            flag,
+        }
     }
 
     pub fn cancel(&self, id: &str) -> bool {
@@ -151,8 +169,7 @@ fn extra_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// Directory of the application. Hurl UI is shipped with Hurl: the `hurl`
-/// found next to it is the one whose options it knows (see [`options`]).
+/// Also support installing the CLI and UI into the same bin directory.
 fn own_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     exe.parent().map(Path::to_path_buf)
@@ -329,16 +346,20 @@ impl Hurlfmt {
     /// `hurlfmt`, which reads the text from its standard input and names it
     /// `-`.
     pub fn syntax_error(&self, hurl_path: &str, text: &str) -> Option<String> {
-        let hurlfmt = self.locate(hurl_path)?;
-        match self.check_with(&hurlfmt, text, check_syntax) {
-            Ok(error) => error,
-            Err(_) => {
+        self.try_syntax_error(hurl_path, text).ok().flatten()
+    }
+
+    /// Like `syntax_error`, but distinguishes an unavailable checker from valid text.
+    pub fn try_syntax_error(&self, hurl_path: &str, text: &str) -> Result<Option<String>, String> {
+        let hurlfmt = self
+            .locate(hurl_path)
+            .ok_or("hurlfmt unavailable: syntax not checked")?;
+        self.check_with(&hurlfmt, text, check_syntax)
+            .inspect_err(|_| {
                 // Moved, removed, not executable...: searched again the next
                 // time.
                 self.locations.lock().unwrap().remove(hurl_path);
-                None
-            }
-        }
+            })
     }
 
     /// Outcome of `check` for this text, run only when the same text was not
@@ -913,6 +934,14 @@ fn read_pipe<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHand
 }
 
 pub fn run(runs: &Runs, secrets: &[KeyValue], req: &RunRequest) -> Result<Value, String> {
+    execute(&runs.register(&req.run_id), secrets, req)
+}
+
+pub(crate) fn execute(
+    cancel: &Registration,
+    secrets: &[KeyValue],
+    req: &RunRequest,
+) -> Result<Value, String> {
     let hurl = locate("hurl", &req.hurl_path).ok_or_else(|| {
         if req.hurl_path.trim().is_empty() {
             "hurl binary not found: install Hurl (https://hurl.dev) or set its path in the preferences".to_string()
@@ -944,35 +973,32 @@ pub fn run(runs: &Runs, secrets: &[KeyValue], req: &RunRequest) -> Result<Value,
         .collect::<Vec<_>>()
         .join(" ");
 
-    let cancel = runs.register(&req.run_id);
     let started = Instant::now();
-    let spawned = cmd.spawn();
-    let mut child = match spawned {
-        Ok(c) => c,
-        Err(e) => {
-            runs.unregister(&req.run_id);
-            return Err(format!("cannot start {}: {e}", hurl.display()));
-        }
-    };
-    let stdout = read_pipe(child.stdout.take());
-    let stderr = read_pipe(child.stderr.take());
-    let mut cancelled = false;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {
-                if cancel.load(Ordering::SeqCst) && !cancelled {
-                    cancelled = true;
-                    let _ = child.kill();
+    let mut cancelled = cancel.flag.load(Ordering::SeqCst);
+    let (status, stderr) = if cancelled {
+        (None, String::new())
+    } else {
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("cannot start {}: {e}", hurl.display()))?;
+        let stdout = read_pipe(child.stdout.take());
+        let stderr = read_pipe(child.stderr.take());
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) => {
+                    if cancel.flag.load(Ordering::SeqCst) && !cancelled {
+                        cancelled = true;
+                        let _ = child.kill();
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
                 }
-                std::thread::sleep(Duration::from_millis(15));
+                Err(_) => break None,
             }
-            Err(_) => break None,
-        }
+        };
+        let _ = stdout.join();
+        (status, stderr.join().unwrap_or_default())
     };
-    runs.unregister(&req.run_id);
-    let _ = stdout.join();
-    let stderr = stderr.join().unwrap_or_default();
     let duration = started.elapsed().as_millis() as u64;
 
     let errors = error_lines(&stderr);

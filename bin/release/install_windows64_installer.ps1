@@ -8,8 +8,9 @@ $project_root_path=(Resolve-Path -LiteralPath $PSScriptRoot\..\..).path
 
 # install windows64 installer
 $package_dir="$project_root_path\target\win-package"
-Start-Process powershell "$package_dir\*installer.exe /S" -NoNewWindow -Wait -PassThru
-if ($LASTEXITCODE) { Throw }
+$installer = Get-Item "$package_dir\*installer.exe"
+$process = Start-Process -FilePath $installer.FullName -ArgumentList '/S' -Wait -PassThru
+if ($process.ExitCode) { Throw "Installer failed: $($process.ExitCode)" }
 
 # refresh env
 $registry_user_path=(Get-ItemProperty -Path 'HKCU:\Environment').Path
@@ -19,12 +20,10 @@ sleep 10
 
 
 # hurl infos
-(Get-Command hurl).Path
-(Get-Command hurlfmt).Path
-hurl --version
-if ($LASTEXITCODE) { Throw }
-hurlfmt --version
-if ($LASTEXITCODE) { Throw }
+foreach ($program in 'hurl', 'hurlfmt') {
+    & "$env:ProgramFiles\hurl\$program.exe" --version | Out-Host
+    if ($LASTEXITCODE) { Throw "Installed $program failed to start" }
+}
 
 cd $actual_dir
 

@@ -1,10 +1,12 @@
+param([string]$Package = "hurl")
+
 Set-StrictMode -Version latest
 $ErrorActionPreference = 'Stop'
 
 write-host -foregroundcolor Cyan "----- install rust -----"
 
 echo "==== get rust version"
-$rust_version = ((Get-Content packages/hurl/Cargo.toml) -match '^rust-version')[0].Split('"')[1]
+$rust_version = ((Get-Content "packages/$Package/Cargo.toml") -match '^rust-version')[0].Split('"')[1]
 echo "rust_version=$rust_version"
 
 echo "==== get rustup-init.exe installer"

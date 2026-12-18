@@ -1,0 +1,7 @@
+[semver pattern: hurlui-x.y.z-x86_64-pc-windows-msvc.zip]
+[elements: total 4, dirs 0, files 2, empty-files 0]
+
+attr     user_group  type  file
+-------  ----------  ----  ----
+-rw----  defN        file  LICENSE
+-rwx---  defN        file  hurlui.exe

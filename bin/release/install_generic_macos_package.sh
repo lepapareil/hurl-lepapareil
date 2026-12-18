@@ -13,6 +13,9 @@ install_dir="/tmp/hurl-generic-macos"
 echo "install_dir=${install_dir}"
 mkdir -p "${install_dir}"
 tar xvf "${generic_macos_package}" -C "${install_dir}" --strip-components=1
+for program in hurl hurlfmt; do
+    "${install_dir}/bin/$program" --version
+done
 
 # Return PATH var to parent shell
 echo "Run this if you want to use fresh built Hurl package:"

@@ -2,6 +2,12 @@
 
 We always have to start with current version x.y.0-snapshot (in all Cargo.toml).
 
+The release publishes separate `hurl` (CLI tools `hurl` and `hurlfmt`) and
+`hurlui` (desktop client only) packages with individual SHA-256 checksums.
+The two workspaces have independent lockfiles but share the release version
+and the Hurl option specifications. See [Hurl UI](packages/hurlui/README.md)
+for the standalone build.
+
 ## CHANGELOG
 
 - Add Enhancement or Bug label to the issue

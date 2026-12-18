@@ -1,0 +1,9 @@
+[semver pattern: hurlui-x.y.z-x86_64-unknown-linux-gnu.tar.gz]
+[elements: total 6, dirs 2, files 2, empty-files 0]
+
+attr        user_group     type  file
+-------     ----------     ----  ----
+drwxr-xr-x  runner/runner  dir   hurlui-x.y.z-x86_64-unknown-linux-gnu/
+-rw-r--r--  runner/runner  file  hurlui-x.y.z-x86_64-unknown-linux-gnu/LICENSE
+drwxr-xr-x  runner/runner  dir   hurlui-x.y.z-x86_64-unknown-linux-gnu/bin/
+-rwxr-xr-x  runner/runner  file  hurlui-x.y.z-x86_64-unknown-linux-gnu/bin/hurlui

@@ -1,0 +1,1513 @@
+mod search;
+mod session;
+#[cfg(test)]
+mod tests;
+mod view;
+
+use crate::editor::{self, Dirty, Document, Field, Form, Pair};
+use crate::model::{self, Row, Settings, Target, basename};
+use crate::results::Results;
+use gpui_kit::component::input::InputEvent;
+use gpui_kit::component::{Theme, ThemeMode};
+use gpui_kit::{
+    App, AppContext, ClipboardItem, Context, FocusHandle, PathPromptOptions, PromptLevel,
+    ScrollHandle, ScrollStrategy, Task, UniformListScrollHandle, Window, actions, rgb,
+};
+use hurlui_core::collection::{self, Collection};
+use hurlui_core::hurlfile::{self, Entry};
+use hurlui_core::{Ctx, options, runner};
+use serde_json::json;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+actions!(
+    hurlui,
+    [
+        Open,
+        FindRequest,
+        FindSource,
+        ShowCommands,
+        ChangeTheme,
+        StopRun,
+        Save,
+        CloseTab,
+        SendRequest,
+        ToggleSidebar,
+        ToggleLayout,
+        Preferences,
+        CopyPath,
+        CopyQuery
+    ]
+);
+
+struct Tab {
+    root: String,
+    path: String,
+    title: String,
+    document: Document,
+    original: String,
+    dirty: Dirty,
+    results: Results,
+    running: Option<Running>,
+    message: String,
+    warning: Option<String>,
+    syntax_message: Option<String>,
+    syntax_check: Option<Task<()>>,
+}
+
+impl Tab {
+    fn check_draft(
+        &mut self,
+        syntax: Arc<runner::Hurlfmt>,
+        binary: String,
+        cx: &mut Context<Workspace>,
+    ) {
+        let Document::File(editor) = &self.document else {
+            return;
+        };
+        self.syntax_message = None;
+        let editor = editor.clone();
+        let delay = cx
+            .background_executor()
+            .timer(std::time::Duration::from_millis(400));
+        // Replacing this task on the next change cancels both the debounce and stale results.
+        self.syntax_check = Some(cx.spawn(async move |this, cx| {
+            delay.await;
+            let raw = cx.read_entity(&editor, |state, _| state.value());
+            let check = cx.background_spawn(async move { syntax.try_syntax_error(&binary, &raw) });
+            let warning = match check.await {
+                Ok(warning) => warning,
+                Err(error) => Some(error),
+            };
+            let _ =
+                this.update(cx, |ui, cx| {
+                    if let Some(tab) = ui.tabs.iter_mut().find(
+                        |tab| matches!(&tab.document, Document::File(state) if *state == editor),
+                    ) {
+                        tab.syntax_message = editor::diagnose(&editor, warning, cx);
+                        cx.notify();
+                    }
+                });
+        }));
+        cx.notify();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Operation {
+    NewCollection,
+    Rename,
+    Move,
+    Clone,
+    Delete,
+    NewEnv,
+    CloneEnv,
+    RenameEnv,
+    DeleteEnv,
+    Import,
+}
+
+struct Prompt {
+    op: Operation,
+    row: Row,
+    input: Field,
+    snapshot: Option<String>,
+}
+
+struct Running {
+    id: String,
+    file: String,
+    queue: VecDeque<runner::RunRequest>,
+    stopping: bool,
+}
+
+pub struct Workspace {
+    focus: FocusHandle,
+    core: Arc<Ctx>,
+    settings: Settings,
+    settings_error: Option<String>,
+    folders: HashMap<String, Collection>,
+    scans: HashMap<String, usize>,
+    rows: Vec<Row>,
+    tree_scroll: UniformListScrollHandle,
+    selected: Option<Row>,
+    search: Field,
+    source_search: search::Search,
+    option_search: Field,
+    tabs: Vec<Tab>,
+    restoring: bool,
+    tab_scroll: ScrollHandle,
+    active: usize,
+    sidebar: bool,
+    prompt: Option<Prompt>,
+    quitting: bool,
+    sequence: usize,
+    error: Option<String>,
+    syntax: Arc<runner::Hurlfmt>,
+    pending: HashSet<String>,
+    opening: Option<(String, Option<usize>)>,
+    revisions: HashMap<String, usize>,
+}
+
+impl Workspace {
+    pub fn new(config: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        editor::register_xml();
+        let (settings, error) = match Settings::load(&config) {
+            Ok(settings) => (settings, None),
+            Err(error) => (Settings::default(), Some(error)),
+        };
+        let (tx, rx) = async_channel::unbounded();
+        let core = Ctx::new(
+            config,
+            Box::new(move |_, payload| {
+                if let Some(path) = payload["path"].as_str() {
+                    let _ = tx.try_send(path.to_owned());
+                }
+            }),
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(root) = rx.recv().await {
+                if this
+                    .update_in(cx, |ui, window, cx| ui.scan(root, window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        let search = editor::field("", "Filter files and requests", window, cx);
+        cx.subscribe_in(&search, window, |ui, _, event, w, cx| match event {
+            InputEvent::Change => {
+                ui.refresh_rows(cx);
+                ui.tree_scroll.scroll_to_item(0, ScrollStrategy::Top);
+            }
+            InputEvent::PressEnter { .. } => {
+                if let Some(row) = ui
+                    .rows
+                    .iter()
+                    .find(|row| matches!(row.target, Target::Entry(_)))
+                    .or_else(|| ui.rows.iter().find(|row| row.target == Target::File))
+                    .cloned()
+                {
+                    w.focus(&ui.focus, cx);
+                    ui.select(row, w, cx);
+                }
+            }
+            _ => (),
+        })
+        .detach();
+        let option_search = editor::field("", "Filter options by flag or description", window, cx);
+        cx.subscribe(&option_search, |_, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.observe_window_appearance(window, |ui, w, cx| {
+            if ui.settings.prefs.theme == "system" {
+                ui.theme(w, cx);
+            }
+        })
+        .detach();
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let mut ui = Self {
+            focus,
+            core,
+            settings,
+            settings_error: error.clone(),
+            folders: HashMap::new(),
+            scans: HashMap::new(),
+            rows: vec![],
+            tree_scroll: UniformListScrollHandle::new(),
+            selected: None,
+            search,
+            source_search: search::Search::new(window, cx),
+            option_search,
+            tabs: vec![],
+            restoring: false,
+            tab_scroll: ScrollHandle::new(),
+            active: 0,
+            sidebar: true,
+            prompt: None,
+            quitting: false,
+            sequence: 0,
+            error,
+            syntax: Arc::new(runner::Hurlfmt::default()),
+            pending: HashSet::new(),
+            opening: None,
+            revisions: HashMap::new(),
+        };
+        ui.theme(window, cx);
+        ui.restore_tabs(window, cx);
+        cx.observe_self(|ui, _| ui.remember_tabs()).detach();
+        for path in ui.settings.collections.clone() {
+            ui.scan(path, window, cx);
+        }
+        ui.refresh_rows(cx);
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            let Some(ui) = weak.upgrade() else {
+                return true;
+            };
+            if ui.read(cx).quitting {
+                return false;
+            }
+            if !ui
+                .read(cx)
+                .tabs
+                .iter()
+                .any(|tab| tab.dirty.get() || tab.running.is_some())
+            {
+                return true;
+            }
+            let answer = window.prompt(
+                PromptLevel::Warning,
+                "Stop all runs, discard changes and quit Hurl UI?",
+                None,
+                &["Cancel", "Quit"],
+                cx,
+            );
+            window
+                .spawn(cx, async move |cx| {
+                    if answer.await == Ok(1) {
+                        let _ = cx.update(|window, cx| {
+                            ui.update(cx, |ui, cx| {
+                                if ui.has_runs() {
+                                    ui.quitting = true;
+                                    for index in 0..ui.tabs.len() {
+                                        ui.cancel(index);
+                                    }
+                                    cx.notify();
+                                } else {
+                                    window.remove_window();
+                                }
+                            });
+                        });
+                    }
+                })
+                .detach();
+            false
+        });
+        ui
+    }
+
+    fn theme(&self, window: &mut Window, cx: &mut App) {
+        match self.settings.prefs.theme.as_str() {
+            "dark" => Theme::change(ThemeMode::Dark, Some(window), cx),
+            "light" => Theme::change(ThemeMode::Light, Some(window), cx),
+            _ => Theme::sync_system_appearance(Some(window), cx),
+        }
+        Theme::update(cx, |theme| {
+            let dark = theme.is_dark();
+            theme.background = rgb(if dark { 0x181a21 } else { 0xffffff }).into();
+            theme.sidebar = rgb(if dark { 0x11131a } else { 0xf5f6fa }).into();
+            theme.border = rgb(if dark { 0x303440 } else { 0xdfe2eb }).into();
+            theme.muted_foreground = rgb(if dark { 0xa7aec1 } else { 0x596178 }).into();
+            theme.ring = rgb(if dark { 0xff689d } else { 0xbf1257 }).into();
+            theme.success = rgb(if dark { 0x54d9ac } else { 0x006c50 }).into();
+            theme.info = rgb(if dark { 0x79baff } else { 0x1857ae }).into();
+            theme.danger = rgb(if dark { 0xff8895 } else { 0xb42339 }).into();
+            theme.button_primary = rgb(0xc9165b).into();
+            theme.button_primary_hover = rgb(0xdf1a68).into();
+            theme.button_primary_active = rgb(0xa50f48).into();
+            theme.button_primary_foreground = rgb(0xffffff).into();
+        });
+    }
+
+    fn persist(&mut self) {
+        if let Some(e) = &self.settings_error {
+            self.error = Some(e.clone());
+        } else if let Err(e) = self.settings.save(&self.core.config_dir) {
+            self.error = Some(e);
+        }
+    }
+
+    fn refresh_rows(&mut self, cx: &mut Context<Self>) {
+        let rows = model::rows(&self.settings, &self.folders, &self.search.read(cx).value());
+        // A newly created file only appears once its asynchronous scan has finished.
+        if let Some(selected) = &self.selected
+            && selected.target == Target::File
+        {
+            let matches = |row: &Row| {
+                row.root == selected.root && row.path == selected.path && row.target == Target::File
+            };
+            if !self.rows.iter().any(matches)
+                && let Some(i) = rows.iter().position(matches)
+            {
+                self.tree_scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+            }
+        }
+        self.rows = rows;
+        cx.notify();
+    }
+
+    pub(crate) fn variable_names(&self) -> Vec<String> {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return vec![];
+        };
+        let Some(name) = self.settings.active_env.get(&tab.root) else {
+            return vec![];
+        };
+        self.folders
+            .get(&tab.root)
+            .into_iter()
+            .flat_map(|folder| &folder.environments)
+            .filter(|env| env.name == *name)
+            .flat_map(|env| env.variables.iter().map(|variable| variable.name.clone()))
+            .collect()
+    }
+
+    fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pick_folder(false, window, cx);
+    }
+
+    fn pick_folder(&mut self, create: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: !create,
+            prompt: Some(
+                if create {
+                    "Choose parent folder"
+                } else {
+                    "Open folder"
+                }
+                .into(),
+            ),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = picker
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.map_err(|e| e.to_string()));
+            let _ = this.update_in(cx, |ui, window, cx| {
+                match result {
+                    Ok(Some(paths)) => {
+                        for path in paths {
+                            let path = path.to_string_lossy().into_owned();
+                            if create {
+                                let row = Row {
+                                    root: path.clone(),
+                                    text: path.clone(),
+                                    method: None,
+                                    path,
+                                    depth: 0,
+                                    target: Target::Folder,
+                                };
+                                ui.prompt = Some(Prompt {
+                                    op: Operation::NewCollection,
+                                    row,
+                                    input: editor::field("", "Name", window, cx),
+                                    snapshot: None,
+                                });
+                            } else {
+                                ui.add_folder(path, window, cx);
+                            }
+                        }
+                    }
+                    Ok(None) => (),
+                    Err(e) => ui.error = Some(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn pick_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        let tab = self.tabs.get(self.active).ok_or("Select a request")?;
+        let Document::Entry(form) = &tab.document else {
+            return Err("Select a request".into());
+        };
+        let body = form.body.clone();
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose request body".into()),
+        });
+        cx.spawn_in(window, async move |this,cx| {
+            let result = picker.await.map_err(|e| e.to_string()).and_then(|r|r.map_err(|e|e.to_string()));
+            let _=this.update_in(cx,|ui,w,cx| {
+                match result {
+                    Ok(Some(paths)) => {
+                        let Some(path)=paths.first() else {return};
+                        for tab in &mut ui.tabs {
+                            if let Document::Entry(form)=&mut tab.document && form.body==body {
+                                let (value,outside)=collection::body_file_path(&tab.path,&path.to_string_lossy());
+                                body.update(cx,|s,cx| {s.set_highlighter("text",cx); s.set_value(value,w,cx);});
+                                form.entry.body.mode="file".into();
+                                tab.dirty.set(true);
+                                if outside { ui.error=Some("Outside the request directory: check --file-root before sending".into()); }
+                                break;
+                            }
+                        }
+                    }
+                    Ok(None)=>(),
+                    Err(error)=>ui.error=Some(error),
+                }
+                cx.notify();
+            });
+        }).detach();
+        Ok(())
+    }
+
+    fn add_folder(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.settings.collections.contains(&path) {
+            self.settings.collections.push(path.clone());
+        }
+        self.settings.expanded.insert(path.clone(), true);
+        self.persist();
+        self.scan(path, window, cx);
+        self.refresh_rows(cx);
+    }
+
+    fn scan(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.settings.collections.contains(&path) {
+            return;
+        }
+        self.sequence += 1;
+        let id = self.sequence;
+        self.scans.insert(path.clone(), id);
+        let core = self.core.clone();
+        let root = path.clone();
+        let task = cx.background_spawn(async move { core.scan(&root) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |ui, window, cx| {
+                if ui.scans.get(&path) != Some(&id) {
+                    return;
+                }
+                ui.scans.remove(&path);
+                match result {
+                    Ok(folder) => {
+                        if let Err(e) = ui.core.watch(&path) {
+                            ui.error = Some(e);
+                        }
+                        ui.folders.insert(path.clone(), folder);
+                        ui.reload_changed(&path, window, cx);
+                    }
+                    Err(e) => {
+                        ui.folders.remove(&path);
+                        ui.error = Some(e);
+                    }
+                }
+                ui.refresh_rows(cx);
+                if ui.selected.is_none()
+                    && ui.prompt.is_none()
+                    && ui.tabs.get(ui.active).is_some_and(|t| t.root == path)
+                    && ui.opening.is_none()
+                {
+                    ui.sync_selection();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn reload_changed(&mut self, root: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let paths: HashSet<_> = self
+            .tabs
+            .iter()
+            .filter(|t| {
+                t.root == root && matches!(t.document, Document::File(_) | Document::Entry(_))
+            })
+            .map(|t| t.path.clone())
+            .collect();
+        for path in paths {
+            self.sequence += 1;
+            let revision = self.sequence;
+            self.revisions.insert(path.clone(), revision);
+            let file = path.clone();
+            let task = cx.background_spawn(async move { collection::read_text(&file) });
+            cx.spawn_in(window, async move |this, cx| {
+                let result = task.await;
+                let _ = this.update_in(cx, |ui, window, cx| {
+                    if ui.revisions.get(&path) != Some(&revision) {
+                        return;
+                    }
+                    ui.revisions.remove(&path);
+                    let raw = match result {
+                        Ok(text) => text,
+                        Err(e) => {
+                            ui.error = Some(e);
+                            cx.notify();
+                            return;
+                        }
+                    };
+                    for tab in ui
+                        .tabs
+                        .iter_mut()
+                        .filter(|t| t.path == path && t.original != raw)
+                    {
+                        if !matches!(tab.document, Document::Entry(_) | Document::File(_)) {
+                            continue;
+                        }
+                        if tab.dirty.get() {
+                            tab.warning = Some(
+                                "Changed on disk. Save is blocked; copy your edits or reload."
+                                    .into(),
+                            );
+                            continue;
+                        }
+                        match &mut tab.document {
+                            Document::File(state) => {
+                                state.update(cx, |s, cx| s.set_value(raw.clone(), window, cx));
+                                tab.check_draft(
+                                    ui.syntax.clone(),
+                                    ui.settings.prefs.hurl_path.clone(),
+                                    cx,
+                                );
+                            }
+                            Document::Entry(form) => {
+                                let entries = hurlfile::parse(&raw);
+                                let same = |e: &&Entry| {
+                                    e.method == form.entry.method
+                                        && e.url == form.entry.url
+                                        && e.name() == form.entry.name()
+                                };
+                                let Some(next) = entries
+                                    .iter()
+                                    .filter(same)
+                                    .min_by_key(|e| e.index.abs_diff(form.entry.index))
+                                else {
+                                    tab.warning = Some(
+                                        "Request changed or removed. Reopen from the sidebar."
+                                            .into(),
+                                    );
+                                    continue;
+                                };
+                                let section = form.section;
+                                let hints = editor::FormHints::from_entries(&entries, next.index);
+                                **form = Form::new(next.clone(), hints, &tab.dirty, window, cx);
+                                form.section = section;
+                                tab.title = format!("{} #{}", tab.path, next.index);
+                            }
+                            _ => continue,
+                        }
+                        tab.original.clone_from(&raw);
+                        tab.warning = None;
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn select(&mut self, row: Row, window: &mut Window, cx: &mut Context<Self>) {
+        self.opening = None;
+        self.selected = Some(row.clone());
+        self.prompt = None;
+        if row.target != Target::Folder {
+            self.open_file(row.clone(), None, window, cx);
+        }
+        if !matches!(row.target, Target::Entry(_)) && self.search.read(cx).value().trim().is_empty()
+        {
+            self.toggle_node(&row, cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_node(&mut self, row: &Row, cx: &mut Context<Self>) {
+        let expanded = self
+            .settings
+            .expanded
+            .entry(row.path.clone())
+            .or_insert(row.depth == 0);
+        *expanded = !*expanded;
+        self.persist();
+        self.refresh_rows(cx);
+    }
+
+    fn activate(&mut self, title: &str) -> bool {
+        self.opening = None;
+        if let Some(i) = self.tabs.iter().position(|t| t.title == title) {
+            self.active = i;
+            self.tab_scroll.scroll_to_item(i);
+            return true;
+        }
+        false
+    }
+
+    fn push(&mut self, row: &Row, title: String, doc: Document, original: String, dirty: Dirty) {
+        self.active = self.tabs.len();
+        self.tab_scroll.scroll_to_item(self.active);
+        self.tabs.push(Tab {
+            root: row.root.clone(),
+            path: row.path.clone(),
+            title,
+            document: doc,
+            original,
+            dirty,
+            results: Results::default(),
+            running: None,
+            message: "Ready".into(),
+            warning: None,
+            syntax_message: None,
+            syntax_check: None,
+        });
+    }
+
+    fn open_file(
+        &mut self,
+        row: Row,
+        line: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let title = row.tab_title();
+        if self.activate(&title) {
+            self.reveal_match(line, window, cx);
+            return;
+        }
+        self.opening = Some((title.clone(), line));
+        if !self.pending.insert(title.clone()) {
+            return;
+        }
+        let target = row.clone();
+        let syntax = self.syntax.clone();
+        let binary = self.settings.prefs.hurl_path.clone();
+        let task = cx.background_spawn(async move { session::load(&target, &syntax, &binary) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |ui, window, cx| {
+                ui.pending.remove(&title);
+                let Some((opening, line)) = &ui.opening else {
+                    return;
+                };
+                if opening != &title || !ui.settings.collections.contains(&row.root) {
+                    return;
+                }
+                let line = *line;
+                ui.opening = None;
+                match result {
+                    Ok(loaded) => {
+                        ui.push_loaded(&row, loaded, window, cx);
+                        ui.reveal_match(line, window, cx);
+                    }
+                    Err(e) => ui.error = Some(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn edit_entry(
+        &mut self,
+        row: &Row,
+        entry: Entry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let title = format!("{} #new", row.path);
+        if self.activate(&title) {
+            self.sync_selection();
+            return Err("Finish the new request first".into());
+        }
+        let original = collection::read_text(&row.path)?;
+        self.push_new_entry(row, entry, original, window, cx);
+        Ok(())
+    }
+
+    fn push_new_entry(
+        &mut self,
+        row: &Row,
+        entry: Entry,
+        original: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dirty = Dirty::default();
+        dirty.set(true);
+        let form = Form::new(
+            Entry { index: 0, ..entry },
+            editor::FormHints::from_entries(&hurlfile::parse(&original), 0),
+            &dirty,
+            window,
+            cx,
+        );
+        let url = form.url.clone();
+        if row.target == Target::File {
+            self.selected = Some(row.clone());
+        }
+        self.settings.expanded.insert(row.path.clone(), true);
+        self.refresh_rows(cx);
+        self.push(
+            row,
+            format!("{} #new", row.path),
+            Document::Entry(Box::new(form)),
+            original,
+            dirty,
+        );
+        window.defer(cx, move |w, cx| {
+            url.update(cx, |field, cx| field.focus(w, cx));
+        });
+    }
+
+    fn create_child(
+        &mut self,
+        parent: &Row,
+        name: &str,
+        method: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("Enter a name".into());
+        }
+        collection::check_name(name)?;
+        collection::check_collection_path(Path::new(&parent.root), Path::new(&parent.path))?;
+        if let Some(method) = method {
+            let method = method.trim().to_ascii_uppercase();
+            if method.is_empty() || !method.chars().all(|c| c.is_ascii_uppercase()) {
+                return Err("Enter a valid HTTP method".into());
+            }
+            let path = collection::create_file(&parent.path, name, None)?;
+            let row = Row {
+                root: parent.root.clone(),
+                text: basename(&path).into(),
+                path,
+                target: Target::File,
+                method: None,
+                depth: parent.depth + 1,
+            };
+            let entry = Entry {
+                method,
+                ..Entry::default()
+            };
+            if !self.search.read(cx).value().is_empty() {
+                self.search
+                    .update(cx, |field, cx| field.set_value("", window, cx));
+                for ancestor in Path::new(&parent.path)
+                    .ancestors()
+                    .take_while(|path| path.starts_with(&parent.root))
+                {
+                    self.settings
+                        .expanded
+                        .insert(ancestor.to_string_lossy().into_owned(), true);
+                }
+            }
+            self.push_new_entry(&row, entry, String::new(), window, cx);
+        } else {
+            collection::create_folder(&parent.path, name)?;
+        }
+        self.opening = None;
+        self.settings.expanded.insert(parent.path.clone(), true);
+        self.persist();
+        self.scan(parent.root.clone(), window, cx);
+        Ok(())
+    }
+
+    fn preferences(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        if self.activate("Preferences") {
+            return Ok(());
+        }
+        let dirty = Dirty::default();
+        let doc = Document::preferences(&self.settings.prefs, &dirty, window, cx)?;
+        self.open_tool("Preferences", doc, dirty);
+        Ok(())
+    }
+
+    fn open_tool(&mut self, title: &str, doc: Document, dirty: Dirty) {
+        self.prompt = None;
+        if self.activate(title) {
+            return;
+        }
+        let row = Row {
+            path: String::new(),
+            root: String::new(),
+            text: String::new(),
+            method: None,
+            target: Target::Folder,
+            depth: 0,
+        };
+        self.push(&row, title.into(), doc, String::new(), dirty);
+    }
+
+    fn options(
+        &mut self,
+        row: &Row,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let title = format!("{} options", row.path);
+        if self.activate(&title) {
+            return Ok(());
+        }
+        let raw = editor::read_options(&row.path)?;
+        let dirty = Dirty::default();
+        let (values, _) = options::parse_file(&raw);
+        let doc = Document::Options(dirty.editor(
+            options::format_file(&values, &[])?,
+            "text",
+            window,
+            cx,
+        ));
+        self.push(row, title, doc, raw, dirty);
+        Ok(())
+    }
+
+    fn environment(
+        &mut self,
+        row: &Row,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let title = format!("{}/{name}.env", row.root);
+        if self.activate(&title) {
+            return Ok(());
+        }
+        let env = self
+            .folders
+            .get(&row.root)
+            .and_then(|f| f.environments.iter().find(|e| e.name == name))
+            .ok_or("Environment unavailable")?;
+        let dirty = Dirty::default();
+        let rows = env
+            .variables
+            .iter()
+            .map(|v| Pair::new(&v.name, &v.value, v.secret, &dirty, window, cx))
+            .collect();
+        let filter = editor::field("", "Filter variable names", window, cx);
+        cx.subscribe(&filter, |_, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
+        let doc = Document::Environment {
+            name: name.into(),
+            filter,
+            rows,
+            original: env.variables.clone(),
+        };
+        let root = Row {
+            path: row.root.clone(),
+            root: row.root.clone(),
+            target: Target::Folder,
+            text: basename(&row.root).into(),
+            method: None,
+            depth: 0,
+        };
+        self.push(&root, title, doc, String::new(), dirty);
+        Ok(())
+    }
+
+    fn save(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return Ok(());
+        };
+        if !tab.dirty.get() {
+            return Ok(());
+        }
+        if matches!(tab.document, Document::Entry(_) | Document::File(_))
+            && self
+                .tabs
+                .iter()
+                .filter_map(|t| t.running.as_ref())
+                .any(|r| r.file == tab.path)
+        {
+            return Err("Wait for this file's run to finish before saving changes".into());
+        }
+        let tab = &mut self.tabs[self.active];
+        let dir = &self.core.config_dir;
+        let mut entry_save = None;
+        match &mut tab.document {
+            Document::Preferences {
+                path,
+                args,
+                options,
+            } => {
+                if let Some(error) = &self.settings_error {
+                    return Err(error.clone());
+                }
+                let values = editor::option_values(options, cx)?;
+                let prefs = &mut self.settings.prefs;
+                prefs.hurl_path = path.read(cx).value().trim().into();
+                prefs.extra_args = args.read(cx).value().to_string();
+                prefs.options = values;
+                self.settings.save(dir)?;
+                self.syntax.forget();
+            }
+            Document::Options(editor) => {
+                if editor::read_options(&tab.path)? != tab.original {
+                    return Err("Options changed on disk".into());
+                }
+                let values = editor::option_values(editor, cx)?;
+                collection::save_options(&tab.path, &values)?;
+                if let Some(folder) = self.folders.get_mut(&tab.root) {
+                    model::update_options(folder, &tab.path, values);
+                }
+                tab.original = editor::read_options(&tab.path)?;
+            }
+            Document::Environment {
+                name,
+                rows,
+                original,
+                ..
+            } => {
+                let current = collection::environments(dir, &tab.root)
+                    .into_iter()
+                    .find(|env| env.name == *name)
+                    .ok_or("Environment removed")?;
+                if current.variables != *original {
+                    return Err("Environment changed on disk".into());
+                }
+                let values: Vec<_> = rows.iter().map(|row| row.variable(cx)).collect();
+                if values
+                    .iter()
+                    .any(|v| v.name.trim().is_empty() && !v.value.is_empty())
+                {
+                    return Err("Missing variable name".into());
+                }
+                let mut names = HashSet::new();
+                for variable in &values {
+                    let key = variable.name.trim();
+                    if !key.is_empty() && !names.insert(key) {
+                        return Err(format!("Duplicate variable: {key}"));
+                    }
+                }
+                collection::save_environment(dir, &tab.root, name, &values)?;
+                let environments = collection::environments(dir, &tab.root);
+                *original = environments
+                    .iter()
+                    .find(|env| env.name == *name)
+                    .ok_or("Cannot reload environment")?
+                    .variables
+                    .clone();
+                if let Some(folder) = self.folders.get_mut(&tab.root) {
+                    folder.environments = environments;
+                }
+            }
+            Document::Runner => return Ok(()),
+            _ => {
+                let current = collection::read_text(&tab.path)?;
+                if current != tab.original {
+                    return Err(
+                        "File changed on disk. Save blocked to protect external edits.".into(),
+                    );
+                }
+                let source = tab.document.source(&current, cx)?;
+                collection::write_text(&tab.path, &source)?;
+                self.revisions.remove(&tab.path);
+                if let Document::Entry(form) = &mut tab.document {
+                    let index = if form.entry.index == 0 {
+                        hurlfile::parse(&source).len()
+                    } else {
+                        form.entry.index
+                    };
+                    form.entry = form.read(cx)?;
+                    form.entry.index = index;
+                    tab.title = format!("{} #{index}", tab.path);
+                    entry_save = Some((current, index));
+                }
+                tab.original = source;
+                tab.warning = None;
+                tab.syntax_check = None;
+                let syntax = self.syntax.clone();
+                let binary = self.settings.prefs.hurl_path.clone();
+                let raw = tab.original.clone();
+                let path = tab.path.clone();
+                let check = cx.background_spawn(async move {
+                    (
+                        syntax.try_syntax_error(&binary, &raw).unwrap_or_else(Some),
+                        raw,
+                    )
+                });
+                cx.spawn(async move |this, cx| {
+                    let (warning, raw) = check.await;
+                    let _ = this.update(cx, |ui, cx| {
+                        for tab in &mut ui.tabs {
+                            if tab.path == path && tab.original == raw && !tab.dirty.get() {
+                                tab.syntax_message = match &tab.document {
+                                    Document::File(state) => {
+                                        editor::diagnose(state, warning.clone(), cx)
+                                    }
+                                    _ => warning.clone(),
+                                };
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+        tab.dirty.set(false);
+        tab.message = format!("Saved {}", basename(&tab.title));
+        if let Some((before, index)) = entry_save {
+            // A checked splice only changes one entry. Sibling drafts based on
+            // the same revision can safely save against the new source.
+            let (path, source) = (tab.path.clone(), tab.original.clone());
+            for sibling in &mut self.tabs {
+                if sibling.path == path
+                    && sibling.original == before
+                    && let Document::Entry(form) = &sibling.document
+                    && form.entry.index != index
+                {
+                    sibling.original.clone_from(&source);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        if tab.running.is_some() {
+            self.error = Some("Stop the run before closing its tab".into());
+        } else if tab.dirty.get() {
+            let title = tab.title.clone();
+            let answer = window.prompt(
+                PromptLevel::Warning,
+                "Discard unsaved changes?",
+                Some(&title),
+                &["Cancel", "Discard"],
+                cx,
+            );
+            cx.spawn(async move |this, cx| {
+                if answer.await == Ok(1) {
+                    let _ = this.update(cx, |ui, cx| {
+                        if let Some(i) = ui
+                            .tabs
+                            .iter()
+                            .position(|tab| tab.title == title && tab.running.is_none())
+                        {
+                            ui.remove_tab(i);
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+        } else {
+            self.remove_tab(self.active);
+        }
+        cx.notify();
+    }
+
+    fn remove_tab(&mut self, index: usize) {
+        self.tabs.remove(index);
+        if self.active > index {
+            self.active -= 1;
+        }
+        self.active = self.active.min(self.tabs.len().saturating_sub(1));
+        self.sync_selection();
+    }
+
+    fn sync_selection(&mut self) {
+        self.opening = None;
+        self.prompt = None;
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        self.tab_scroll.scroll_to_item(self.active);
+        let target = match &tab.document {
+            Document::Entry(f) if f.entry.index == 0 => Target::File,
+            Document::Entry(f) => Target::Entry(f.entry.index),
+            Document::File(_) => Target::File,
+            _ => Target::Folder,
+        };
+        if !tab.root.is_empty() {
+            let position = |target| {
+                self.rows
+                    .iter()
+                    .position(|r| r.root == tab.root && r.path == tab.path && r.target == target)
+            };
+            if let Some(i) = position(target).or_else(|| position(Target::File)) {
+                self.selected = Some(self.rows[i].clone());
+                self.tree_scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+            } else {
+                self.selected = self.rows.iter().find(|r| r.path == tab.root).cloned();
+            }
+        }
+    }
+
+    fn has_runs(&self) -> bool {
+        self.tabs.iter().any(|tab| tab.running.is_some())
+    }
+
+    fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        if self.quitting
+            || self
+                .tabs
+                .get(self.active)
+                .is_some_and(|t| t.running.is_some())
+        {
+            return Err("This tab is already running or stopping".into());
+        }
+        if !self.tabs.get(self.active).is_some_and(|t| {
+            matches!(
+                t.document,
+                Document::Entry(_) | Document::File(_) | Document::Runner
+            )
+        }) {
+            return Err("Select a request or file".into());
+        }
+        self.save(cx)?;
+        let tab = self
+            .tabs
+            .get_mut(self.active)
+            .ok_or("Open a request or file first")?;
+        let folder = self.folders.get(&tab.root).ok_or("Folder unavailable")?;
+        let mut paths = Vec::new();
+        let index = match &tab.document {
+            Document::Runner => {
+                model::files(&folder.children, Path::new(&tab.path), &mut paths);
+                None
+            }
+            Document::File(_) => {
+                paths.push(tab.path.clone());
+                None
+            }
+            Document::Entry(f) => {
+                paths.push(tab.path.clone());
+                Some(f.entry.index)
+            }
+            _ => return Err("Select a request or file".into()),
+        };
+        if paths.is_empty() {
+            return Err("No Hurl files to run".into());
+        }
+        if !matches!(tab.document, Document::Runner)
+            && collection::read_text(&tab.path)? != tab.original
+        {
+            return Err("Request changed on disk. Reopen it before sending.".into());
+        }
+        let queue = paths
+            .iter()
+            .map(|path| self.settings.request(folder, path, index))
+            .collect();
+        tab.results = Results::default();
+        if matches!(tab.document, Document::Runner) {
+            tab.results.files = paths
+                .iter()
+                .map(|path| {
+                    let path = Path::new(path);
+                    path.strip_prefix(&tab.path)
+                        .unwrap_or(path)
+                        .display()
+                        .to_string()
+                })
+                .collect();
+        }
+        tab.running = Some(Running {
+            id: String::new(),
+            file: String::new(),
+            queue,
+            stopping: false,
+        });
+        self.next(self.active, window, cx);
+        Ok(())
+    }
+
+    fn next(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = &mut self.tabs[index];
+        let Some(run) = &mut tab.running else { return };
+        let Some(mut request) = run.queue.pop_front() else {
+            tab.running = None;
+            if matches!(tab.document, Document::Runner) {
+                tab.message = tab.results.folder_summary();
+            }
+            return;
+        };
+        self.sequence += 1;
+        run.id = self.sequence.to_string();
+        run.file.clone_from(&request.file);
+        tab.message = format!(
+            "Running {} ({} queued)",
+            basename(&run.file),
+            run.queue.len()
+        );
+        let id = run.id.clone();
+        request.run_id.clone_from(&run.id);
+        let file = request.file.clone();
+        let execute = self.core.prepare_run(request);
+        let task = cx.background_spawn(async move {
+            execute().unwrap_or_else(|error| {
+                json!({
+                    "file":file, "success":false, "durationMs":0, "errors":error
+                })
+            })
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let report = task.await;
+            let _ = this.update_in(cx, |ui, window, cx| {
+                // Other tabs may have closed while this worker was running.
+                let Some(index) = ui
+                    .tabs
+                    .iter()
+                    .position(|tab| tab.running.as_ref().is_some_and(|r| r.id == id))
+                else {
+                    return;
+                };
+                if ui.quitting {
+                    ui.tabs[index].running = None;
+                    if !ui.has_runs() {
+                        window.remove_window();
+                    }
+                    return;
+                }
+                ui.tabs[index].message = crate::results::summary(&report);
+                ui.tabs[index].results.push(report, window, cx);
+                ui.next(index, window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn cancel(&mut self, index: usize) {
+        if let Some(tab) = self.tabs.get_mut(index)
+            && let Some(run) = &mut tab.running
+        {
+            run.queue.clear();
+            run.stopping = true;
+            self.core.cancel(&run.id);
+            tab.message = "Stopping...".into();
+        }
+    }
+
+    fn prepare_move(
+        &mut self,
+        source: &Row,
+        target: &Row,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if target.root != source.root {
+            return Err("Move within the same collection only".into());
+        }
+        let path = Path::new(&source.path);
+        let folder = Path::new(&target.path);
+        if folder.starts_with(path) || path.parent() == Some(folder) {
+            return Err("Choose another folder outside this item".into());
+        }
+        self.prompt = Some(Prompt {
+            row: source.clone(),
+            op: Operation::Move,
+            snapshot: Some(target.path.clone()),
+            input: editor::field("", "", window, cx),
+        });
+        Ok(())
+    }
+
+    fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        let prompt = self.prompt.as_ref().ok_or("No pending operation")?;
+        let row = prompt.row.clone();
+        let op = prompt.op;
+        let input = prompt.input.read(cx).value();
+        let value = input.trim();
+        let dir = &self.core.config_dir;
+        let env = self
+            .settings
+            .active_env
+            .get(&row.root)
+            .cloned()
+            .unwrap_or_default();
+        if matches!(
+            op,
+            Operation::RenameEnv | Operation::DeleteEnv | Operation::CloneEnv
+        ) && Some(&env) != prompt.snapshot.as_ref()
+        {
+            return Err("Selected environment changed. Cancel and try again.".into());
+        }
+        let affected = |t: &Tab| {
+            if matches!(op, Operation::RenameEnv | Operation::DeleteEnv) {
+                t.root == row.root
+                    && matches!(&t.document,Document::Environment { name, .. } if name == &env)
+            } else {
+                Path::new(&t.path).starts_with(&row.path)
+            }
+        };
+        let destructive = matches!(
+            op,
+            Operation::Rename | Operation::Delete | Operation::RenameEnv | Operation::DeleteEnv
+        );
+        if (destructive || op == Operation::Move)
+            && (self.has_runs() || self.tabs.iter().any(|t| affected(t) && t.dirty.get()))
+        {
+            return Err("Save your changes and stop active runs first".into());
+        }
+        let new_file = match op {
+            Operation::NewCollection => {
+                let path = collection::create_collection(&row.path, value)?;
+                self.prompt = None;
+                self.add_folder(path, window, cx);
+                return Ok(());
+            }
+            Operation::Clone => Some(collection::clone_file(&row.path, value)?),
+            Operation::Move => {
+                let destination = prompt
+                    .snapshot
+                    .as_deref()
+                    .ok_or("Missing move destination")?;
+                if self.restoring || !self.pending.is_empty() {
+                    return Err("Wait for files to finish opening".into());
+                }
+                if !self.settings.collections.contains(&row.root) {
+                    return Err("Collection is no longer open".into());
+                }
+                if self
+                    .settings
+                    .collections
+                    .iter()
+                    .any(|root| Path::new(root).starts_with(&row.path))
+                {
+                    return Err("Close nested collections before moving this folder".into());
+                }
+                if Path::new(&row.path).is_dir() != (row.target == Target::Folder) {
+                    return Err("The item changed on disk. Refresh the collection.".into());
+                }
+                let moved = collection::move_path(&row.root, &row.path, destination)?;
+                let relocate = |path: &str| {
+                    let suffix = Path::new(path).strip_prefix(&row.path).ok()?;
+                    Some(if suffix.as_os_str().is_empty() {
+                        moved.clone()
+                    } else {
+                        Path::new(&moved)
+                            .join(suffix)
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+                };
+                for tab in &mut self.tabs {
+                    if let Some(path) = relocate(&tab.path) {
+                        tab.title = tab.title.replacen(&tab.path, &path, 1);
+                        tab.path = path;
+                    }
+                }
+                self.revisions
+                    .retain(|path, _| !Path::new(path).starts_with(&row.path));
+                let expanded = &mut self.settings.expanded;
+                *expanded = std::mem::take(expanded)
+                    .into_iter()
+                    .map(|(path, open)| (relocate(&path).unwrap_or(path), open))
+                    .collect();
+                expanded.insert(destination.to_owned(), true);
+                if let Some(selected) = &mut self.selected
+                    && let Some(path) = relocate(&selected.path)
+                {
+                    selected.depth = Path::new(&path).components().count()
+                        - Path::new(&selected.root).components().count()
+                        + usize::from(matches!(selected.target, Target::Entry(_)));
+                    selected.path = path;
+                }
+                self.source_search.invalidate();
+                None
+            }
+            Operation::Rename => {
+                collection::rename_path(&row.path, value)?;
+                None
+            }
+            Operation::Delete => {
+                if let Target::Entry(index) = row.target {
+                    let text = collection::read_text(&row.path)?;
+                    if Some(&text) != prompt.snapshot.as_ref() {
+                        return Err("File changed on disk".into());
+                    }
+                    collection::write_text(&row.path, &hurlfile::delete_entry(&text, index)?)?;
+                } else if row.depth == 0 {
+                    self.core.unwatch(&row.root);
+                    self.scans.remove(&row.root);
+                    self.settings.collections.retain(|p| p != &row.root);
+                    self.folders.remove(&row.root);
+                } else {
+                    collection::delete_path(&row.path)?;
+                }
+                None
+            }
+            Operation::NewEnv | Operation::CloneEnv => {
+                if op == Operation::CloneEnv {
+                    if self.tabs.iter().any(|t| t.root == row.root && t.dirty.get()
+                        && matches!(&t.document, Document::Environment {name, ..} if name == &env)) {
+                        return Err("Save the source environment before duplicating it".into());
+                    }
+                    collection::duplicate_environment(dir, &row.root, &env, value)?;
+                } else {
+                    collection::create_environment(dir, &row.root, value)?;
+                }
+                self.settings
+                    .active_env
+                    .insert(row.root.clone(), value.into());
+                None
+            }
+            Operation::RenameEnv => {
+                collection::rename_environment(dir, &row.root, &env, value)?;
+                self.settings
+                    .active_env
+                    .insert(row.root.clone(), value.into());
+                None
+            }
+            Operation::DeleteEnv => {
+                collection::delete_environment(dir, &row.root, &env)?;
+                self.settings.active_env.remove(&row.root);
+                None
+            }
+            Operation::Import => {
+                let fmt = self.syntax.locate(&self.settings.prefs.hurl_path);
+                let text = runner::curl_to_hurl(fmt.as_deref(), value)?;
+                let entry = hurlfile::parse(&text)
+                    .into_iter()
+                    .next()
+                    .ok_or("No request in command")?;
+                self.edit_entry(&row, entry, window, cx)?;
+                None
+            }
+        };
+        if destructive {
+            self.tabs.retain(|t| !affected(t));
+            self.active = self.active.min(self.tabs.len().saturating_sub(1));
+            self.selected = None;
+            self.sync_selection();
+        }
+        self.persist();
+        self.scan(row.root.clone(), window, cx);
+        self.refresh_rows(cx);
+        self.prompt = None;
+        if let Some(path) = new_file {
+            self.select(
+                Row {
+                    root: row.root,
+                    text: basename(&path).into(),
+                    method: None,
+                    path,
+                    target: Target::File,
+                    depth: row.depth + 1,
+                },
+                window,
+                cx,
+            );
+        }
+        Ok(())
+    }
+
+    fn copy_path(&mut self, query: bool, cx: &mut Context<Self>) -> Result<(), String> {
+        let results = &self.tabs.get(self.active).ok_or("No response")?.results;
+        let editor = results.output.as_ref().ok_or("No body")?.read(cx);
+        let offset = editor
+            .context_menu_offset()
+            .unwrap_or_else(|| editor.cursor());
+        let mut path = crate::results::path_at(&editor.value(), results.language, offset)
+            .ok_or("No path at this position")?;
+        if query {
+            path = if results.language == "xml" {
+                format!("xpath {:?}", format!("string({path})"))
+            } else {
+                format!("jsonpath {path:?}")
+            };
+        }
+        self.tabs[self.active].message = format!("Copied {path}");
+        cx.write_to_clipboard(ClipboardItem::new_string(path));
+        Ok(())
+    }
+}

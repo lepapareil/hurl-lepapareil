@@ -21,12 +21,10 @@ $env:Path = "$package_dir;$registry_user_path;$registry_machine_path"
 sleep 10
 
 # hurl infos
-(Get-Command hurl).Path
-(Get-Command hurlfmt).Path
-hurl --version
-if ($LASTEXITCODE) { Throw }
-hurlfmt --version
-if ($LASTEXITCODE) { Throw }
+foreach ($program in 'hurl', 'hurlfmt') {
+    & "$package_dir\$program.exe" --version | Out-Host
+    if ($LASTEXITCODE) { Throw "Packaged $program failed to start" }
+}
 
 cd $actual_dir
 

@@ -10,36 +10,51 @@ homepage = "https://hurl.dev"
 repository = "https://github.com/Orange-OpenSource/hurl"
 publish = false
 
-[lib]
-name = "hurlui_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
-
-[build-dependencies]
-tauri-build = { version = "2.7.4", features = [] }
+rust-version = "1.100.0"
 
 [dependencies]
+anyhow = "1"
+async-channel = "2"
+base64 = "0.23.1"
+chrono = { version = "0.4.45", default-features = false, features = ["std"] }
+dirs = "6"
+env_logger = "0.11"
+gpui-kit = { version = "1.0.0", features = ["tree-sitter"] }
+html5ever = "0.27"
 hurlui_core = { version = "9.0.0", path = "../hurlui_core" }
+lsp-types = "0.97"
+markup5ever_rcdom = "0.3"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.154"
-tauri = { version = "2.12.5", features = [] }
-tauri-plugin-dialog = "2.8.4"
+tree-sitter = "0.27.2"
+tree-sitter-json = "0.24"
+tree-sitter-xml = "0.7"
 
-# Desktop only: the plugin does not exist on mobile, where the system already
-# keeps a single instance of an application.
-[target."cfg(any(target_os = \"macos\", windows, target_os = \"linux\"))".dependencies]
-tauri-plugin-single-instance = "2.5.5"
+[dev-dependencies]
+gpui-kit = { version = "1.0.0", features = ["test-support"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+tempfile = "3"
+tiny_http = "0.12"
 
-# Buttons of the title bar, which is drawn by GTK (see `decoration` in
-# src/lib.rs).
-[target."cfg(target_os = \"linux\")".dependencies]
-gtk = "0.18.2"
+# Resolve GPUI's features independently of the CLI workspace.
+[workspace]
+members = ["../hurlui_core"]
+resolver = "2"
 
-[features]
-# The frontend is embedded in the application: it is built by the build script
-# (see build.rs), which needs Node.js. Without this feature, the application
-# loads the frontend from the Vite development server: this is what
-# `tauri dev` does.
-default = ["custom-protocol"]
-custom-protocol = ["tauri/custom-protocol"]
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
 
 [lints]
 workspace = true
+
+[workspace.lints.rust]
+warnings = "deny"
+
+[workspace.lints.clippy]
+empty_structs_with_brackets = "deny"
+manual_string_new = "deny"
+semicolon_if_nothing_returned = "deny"
+wildcard_imports = "deny"

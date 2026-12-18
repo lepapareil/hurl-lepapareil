@@ -232,7 +232,7 @@ fn strip_comment(s: &str) -> &str {
 
 /// Byte offset of a trailing comment in a line that may hold quoted strings,
 /// backtick strings or `/regex/` literals.
-fn comment_start_quoted(s: &str) -> Option<usize> {
+pub fn comment_start_quoted(s: &str) -> Option<usize> {
     let b = s.as_bytes();
     let mut i = 0;
     let mut quote: Option<u8> = None;
@@ -271,7 +271,7 @@ fn strip_comment_quoted(s: &str) -> &str {
 }
 
 /// Whitespace separated tokens, quotes aware. Returns byte ranges.
-fn tokens(s: &str) -> Vec<(usize, usize)> {
+pub fn tokens(s: &str) -> Vec<(usize, usize)> {
     let b = s.as_bytes();
     let mut out = vec![];
     let mut i = 0;
@@ -778,6 +778,23 @@ fn gather_multiline(lines: &[&str], i: usize) -> (String, usize) {
         return (text, j);
     }
     (lines[i].trim().to_string(), i)
+}
+
+/// Parse the contents of the structured editor's Asserts section. Fenced
+/// strings belong to the preceding assert, including their blank lines.
+pub fn parse_asserts(source: &str) -> Vec<Assert> {
+    let lines: Vec<_> = source.lines().collect();
+    let mut asserts = Vec::new();
+    let mut index = 0;
+    while index < lines.len() {
+        let (line, end) = gather_multiline(&lines, index);
+        let text = strip_comment_quoted(&line);
+        if !text.trim().is_empty() {
+            asserts.push(parse_assert(text));
+        }
+        index = end + 1;
+    }
+    asserts
 }
 
 /// Unexpected content after a request body: the body becomes raw text, made

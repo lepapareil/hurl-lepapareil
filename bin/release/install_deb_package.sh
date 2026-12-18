@@ -12,6 +12,9 @@ dpkg -x "${deb_package}" "${install_dir}"
 
 # Return PATH var to parent shell
 package_dir="${install_dir}/usr/bin"
+for program in hurl hurlfmt; do
+    "${package_dir}/$program" --version
+done
 echo "Run this if you want to use fresh built Hurl package:"
 echo "  export PATH=$package_dir:$PATH"
 

@@ -1,0 +1,9 @@
+[semver pattern: hurlui-x.y.z-x86_64-pc-windows-msvc-installer.exe]
+[elements: total 6, dirs 0, files 4, empty-files 0]
+
+attr     user_group  type  file
+-------  ----------  ----  ----
+-------  ---         file  LICENSE
+-------  ---         file  hurlui.exe
+-------  ---         file  icon.ico
+-------  ---         file  uninstall-hurlui.exe

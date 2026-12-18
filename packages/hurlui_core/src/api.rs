@@ -15,10 +15,7 @@
  * limitations under the License.
  *
  */
-//! Command dispatcher shared by the Tauri shell and the development bridge.
-//!
-//! Every command takes a JSON object and returns a JSON value, so both
-//! transports expose exactly the same API to the frontend.
+//! Shared desktop services and command dispatcher.
 
 use notify::RecommendedWatcher;
 use serde::de::DeserializeOwned;
@@ -48,6 +45,51 @@ pub struct Ctx {
 }
 
 impl Ctx {
+    pub fn scan(&self, path: &str) -> Result<collection::Collection, String> {
+        // Do not hold the lock while reading files.
+        let mut cache = self.scans.lock().unwrap().remove(path).unwrap_or_default();
+        let collection = collection::scan(&self.config_dir, path, &mut cache)?;
+        self.scans.lock().unwrap().insert(path.to_owned(), cache);
+        Ok(collection)
+    }
+
+    pub fn watch(self: &Arc<Self>, path: &str) -> Result<(), String> {
+        let mut watchers = self.watchers.lock().unwrap();
+        if let MapEntry::Vacant(slot) = watchers.entry(path.to_owned()) {
+            let emitter = Arc::downgrade(self);
+            let payload = json!({ "path": path });
+            let watcher = watcher::watch(Path::new(path), move || {
+                if let Some(ctx) = emitter.upgrade() {
+                    (ctx.emit)("collection-changed", payload.clone());
+                }
+            })?;
+            slot.insert(watcher);
+        }
+        Ok(())
+    }
+
+    pub fn unwatch(&self, path: &str) {
+        self.watchers.lock().unwrap().remove(path);
+        self.scans.lock().unwrap().remove(path);
+    }
+
+    /// Register before scheduling the worker so Stop also covers queued work.
+    pub fn prepare_run(&self, req: RunRequest) -> impl FnOnce() -> Result<Value, String> + use<> {
+        let cancel = self.runs.register(&req.run_id);
+        let config = self.config_dir.clone();
+        move || {
+            let secrets = match req.environment.as_deref() {
+                Some(env) if !env.is_empty() => store::secrets(&config, &req.collection, env),
+                _ => vec![],
+            };
+            runner::execute(&cancel, &secrets, &req)
+        }
+    }
+
+    pub fn cancel(&self, id: &str) -> bool {
+        self.runs.cancel(id)
+    }
+
     /// `emit` pushes an event (name, payload) to the frontend.
     pub fn new(config_dir: PathBuf, emit: Emitter) -> Arc<Ctx> {
         // Run directories left by an application which was killed during a
@@ -139,38 +181,18 @@ pub fn dispatch(ctx: &Arc<Ctx>, cmd: &str, args: Value) -> Result<Value, String>
         }
 
         // Collections
-        "scan_collection" => {
-            let path: String = arg(&args, "path")?;
-            // Taken out for the time of the scan: the lock is not held while
-            // files are read. A collection which cannot be scanned any more
-            // loses its cache.
-            let mut cache = ctx.scans.lock().unwrap().remove(&path).unwrap_or_default();
-            let collection = collection::scan(config, &path, &mut cache)?;
-            ctx.scans.lock().unwrap().insert(path, cache);
-            to_value(collection)
-        }
+        "scan_collection" => to_value(ctx.scan(&arg::<String>(&args, "path")?)?),
         "create_collection" => to_value(collection::create_collection(
             &arg::<String>(&args, "parent")?,
             &arg::<String>(&args, "name")?,
         )?),
         "watch_collection" => {
-            let path: String = arg(&args, "path")?;
-            let mut watchers = ctx.watchers.lock().unwrap();
-            if let MapEntry::Vacant(slot) = watchers.entry(path.clone()) {
-                let emitter = ctx.clone();
-                let payload = json!({ "path": path });
-                let watcher = watcher::watch(Path::new(&path), move || {
-                    (emitter.emit)("collection-changed", payload.clone());
-                })?;
-                slot.insert(watcher);
-            }
+            ctx.watch(&arg::<String>(&args, "path")?)?;
             Ok(Value::Null)
         }
         "unwatch_collection" => {
             // The collection is being closed: nothing is kept about it.
-            let path: String = arg(&args, "path")?;
-            ctx.watchers.lock().unwrap().remove(&path);
-            ctx.scans.lock().unwrap().remove(&path);
+            ctx.unwatch(&arg::<String>(&args, "path")?);
             Ok(Value::Null)
         }
 
@@ -303,15 +325,9 @@ pub fn dispatch(ctx: &Arc<Ctx>, cmd: &str, args: Value) -> Result<Value, String>
         "run" => {
             let req: RunRequest =
                 serde_json::from_value(args).map_err(|e| format!("invalid run request: {e}"))?;
-            let secrets = match req.environment.as_deref() {
-                Some(env) if !env.is_empty() => store::secrets(config, &req.collection, env),
-                _ => vec![],
-            };
-            runner::run(&ctx.runs, &secrets, &req)
+            ctx.prepare_run(req)()
         }
-        "cancel_run" => Ok(Value::Bool(
-            ctx.runs.cancel(&arg::<String>(&args, "runId")?),
-        )),
+        "cancel_run" => Ok(Value::Bool(ctx.cancel(&arg::<String>(&args, "runId")?))),
 
         _ => Err(format!("unknown command: {cmd}")),
     }

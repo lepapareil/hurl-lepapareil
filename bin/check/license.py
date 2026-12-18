@@ -13,8 +13,8 @@ import sys
 
 
 def main():
-    deps = get_deps()
-    check_licenses(deps)
+    deps = get_deps("Cargo.toml") + get_deps("packages/hurlui/Cargo.toml")
+    check_licenses(list(dict.fromkeys(deps)))
 
 
 def is_authorized(name: str) -> bool:
@@ -24,6 +24,8 @@ def is_authorized(name: str) -> bool:
         "Zlib",
         "CC0-1.0",
         "MPL-2.0",
+        "0BSD",
+        "BSL-1.0",
         "BSD-2-Clause",
         "BSD-3-Clause",
         "Unicode-3.0",
@@ -80,12 +82,15 @@ def check_licenses(deps: list[tuple[str, str, str, str]]):
         sys.exit(2)
 
 
-def get_deps() -> list[tuple[str, str, str, str]]:
+def get_deps(manifest: str) -> list[tuple[str, str, str, str]]:
     """Returns a list of crates name and licenses"""
     p = subprocess.run(
         [
             "cargo",
             "metadata",
+            "--locked",
+            "--manifest-path",
+            manifest,
             "--format-version",
             "1",
         ],
@@ -94,7 +99,9 @@ def get_deps() -> list[tuple[str, str, str, str]]:
         check=False,
     )
     if p.returncode != 0:
-        print("Error calling cargo metadata")
+        print(
+            f"Error calling cargo metadata for {manifest}: {p.stderr}", file=sys.stderr
+        )
         sys.exit(1)
     data = json.loads(p.stdout)
     packages = data["packages"]
