@@ -48,6 +48,12 @@ fn init(cx: &mut App) {
         key("secondary-shift-p", Box::new(workspace::ShowCommands)),
         key("secondary-shift-f", Box::new(FindSource)),
         key("secondary-s", Box::new(Save)),
+        key("secondary-z", Box::new(gpui_kit::component::input::Undo)),
+        key(
+            "secondary-shift-z",
+            Box::new(gpui_kit::component::input::Redo),
+        ),
+        key("secondary-y", Box::new(gpui_kit::component::input::Redo)),
         key("secondary-w", Box::new(CloseTab)),
         key("secondary-enter", Box::new(SendRequest)),
         key("secondary-\\", Box::new(ToggleSidebar)),

@@ -27,7 +27,7 @@ pub struct SavedTab {
     pub active: bool,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Preferences {
     pub theme: String,
@@ -91,13 +91,13 @@ impl Settings {
         hurlui_core::store::save_state(config, &value)
     }
 
-    pub fn request(&self, folder: &Collection, file: &str, index: Option<usize>) -> RunRequest {
+    fn options_for(&self, folder: &Collection, path: &str) -> Options {
         let mut options = self.prefs.options.clone();
         merge(&mut options, &folder.options);
         let mut nodes = &folder.children;
         while let Some(node) = nodes
             .iter()
-            .find(|node| Path::new(file).starts_with(node_path(node)))
+            .find(|node| Path::new(path).starts_with(node_path(node)))
         {
             match node {
                 Node::Folder {
@@ -114,6 +114,30 @@ impl Settings {
                 }
             }
         }
+        options
+    }
+
+    pub fn folder_jobs(&self, folder: &Collection, path: &str) -> Result<usize, String> {
+        let options = self.options_for(folder, path);
+        if let Some(value) = options.get("jobs").filter(|v| !v.is_null()) {
+            let jobs = value
+                .as_str()
+                .map_or_else(|| value.to_string(), |s| s.trim().to_owned());
+            if !jobs.is_empty() {
+                return jobs
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .map(|n| n as usize)
+                    .ok_or_else(|| format!("Invalid --jobs value: {jobs}"));
+            }
+        }
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn request(&self, folder: &Collection, file: &str, index: Option<usize>) -> RunRequest {
         let to_entry = index.map(|n| n as u32);
         RunRequest {
             file: file.into(),
@@ -126,7 +150,7 @@ impl Settings {
             },
             to_entry,
             hurl_path: self.prefs.hurl_path.clone(),
-            options,
+            options: self.options_for(folder, file),
             verbosity: self.prefs.verbosity.clone(),
             extra_args: self.prefs.extra_args.clone(),
             ..Default::default()

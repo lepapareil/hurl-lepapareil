@@ -116,7 +116,7 @@ impl Workspace {
                     match result {
                         Ok((row, data)) => {
                             let title = row.tab_title();
-                            if ui.pending.contains(&title)
+                            if ui.pending.contains_key(&title)
                                 || ui.tabs.iter().any(|t| t.title == title)
                             {
                                 continue;
@@ -173,15 +173,29 @@ impl Workspace {
             Document::Entry(Box::new(Form::new(entry, hints, &dirty, window, cx)))
         } else {
             let editor = dirty.hurl_editor(raw.clone(), window, cx);
-            cx.subscribe(&editor, |ui, editor, event, cx| {
+            cx.subscribe_in(&editor, window, |ui, editor, event, w, cx| {
                 if !matches!(event, InputEvent::Change) {
                     return;
                 }
                 let tab = ui
                     .tabs
                     .iter_mut()
-                    .find(|tab| matches!(&tab.document, Document::File(state) if *state == editor));
+                    .find(|tab| matches!(&tab.document, Document::File(state) if state == editor));
                 if let Some(tab) = tab {
+                    if tab
+                        .assist
+                        .as_ref()
+                        .is_some_and(|a| a.source != editor.read(cx).value())
+                    {
+                        let state = editor.read(cx);
+                        tab.assist = super::assist::Assist::from_line(
+                            state.value(),
+                            state.cursor_position().line as usize,
+                            None,
+                            w,
+                            cx,
+                        );
+                    }
                     let binary = ui.settings.prefs.hurl_path.clone();
                     tab.check_draft(ui.syntax.clone(), binary, cx);
                 }

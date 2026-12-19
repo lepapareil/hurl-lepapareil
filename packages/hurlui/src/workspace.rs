@@ -1,3 +1,5 @@
+mod assist;
+mod edits;
 mod search;
 mod session;
 #[cfg(test)]
@@ -7,18 +9,21 @@ mod view;
 use crate::editor::{self, Dirty, Document, Field, Form, Pair};
 use crate::model::{self, Row, Settings, Target, basename};
 use crate::results::Results;
+use edits::{Key, Version};
 use gpui_kit::component::input::InputEvent;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{
-    App, AppContext, ClipboardItem, Context, FocusHandle, PathPromptOptions, PromptLevel,
-    ScrollHandle, ScrollStrategy, Task, UniformListScrollHandle, Window, actions, rgb,
+    App, AppContext, ClipboardItem, Context, FocusHandle, PathPromptOptions, Pixels, Point,
+    PromptLevel, ScrollHandle, ScrollStrategy, Task, UniformListScrollHandle, Window, actions, rgb,
 };
 use hurlui_core::collection::{self, Collection};
 use hurlui_core::hurlfile::{self, Entry};
 use hurlui_core::{Ctx, options, runner};
 use serde_json::json;
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 actions!(
@@ -46,8 +51,14 @@ struct Tab {
     path: String,
     title: String,
     document: Document,
+    assist: Option<Box<assist::Assist>>,
+    assist_enabled: bool,
+    request_lines: OnceCell<Rc<[usize]>>,
     original: String,
     dirty: Dirty,
+    staged: Vec<Version>,
+    autosave: Option<Task<()>>,
+    save_error: Option<String>,
     results: Results,
     running: Option<Running>,
     message: String,
@@ -66,6 +77,7 @@ impl Tab {
         let Document::File(editor) = &self.document else {
             return;
         };
+        self.request_lines.take();
         self.syntax_message = None;
         let editor = editor.clone();
         let delay = cx
@@ -96,7 +108,7 @@ impl Tab {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Operation {
-    NewCollection,
+    NewRoot,
     Rename,
     Move,
     Clone,
@@ -115,11 +127,29 @@ struct Prompt {
     snapshot: Option<String>,
 }
 
-struct Running {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunMode {
+    Sequential,
+    Parallel,
+}
+
+struct ActiveFile {
     id: String,
     file: String,
-    queue: VecDeque<runner::RunRequest>,
+}
+
+struct Running {
+    active: HashMap<usize, ActiveFile>,
+    queue: VecDeque<(usize, runner::RunRequest)>,
+    limit: usize,
+    started: std::time::Instant,
     stopping: bool,
+}
+
+enum OpenAction {
+    View(Option<usize>),
+    Expand(usize),
+    Run,
 }
 
 pub struct Workspace {
@@ -131,11 +161,14 @@ pub struct Workspace {
     scans: HashMap<String, usize>,
     rows: Vec<Row>,
     tree_scroll: UniformListScrollHandle,
+    folder_press: Option<(String, Task<()>)>,
+    folder_menu: Option<(Row, Point<Pixels>)>,
     selected: Option<Row>,
     search: Field,
     source_search: search::Search,
     option_search: Field,
     tabs: Vec<Tab>,
+    edits: HashMap<edits::Key, edits::History>,
     restoring: bool,
     tab_scroll: ScrollHandle,
     active: usize,
@@ -145,8 +178,8 @@ pub struct Workspace {
     sequence: usize,
     error: Option<String>,
     syntax: Arc<runner::Hurlfmt>,
-    pending: HashSet<String>,
-    opening: Option<(String, Option<usize>)>,
+    pending: HashMap<String, OpenAction>,
+    opening: Option<String>,
     revisions: HashMap<String, usize>,
 }
 
@@ -222,11 +255,14 @@ impl Workspace {
             scans: HashMap::new(),
             rows: vec![],
             tree_scroll: UniformListScrollHandle::new(),
+            folder_press: None,
+            folder_menu: None,
             selected: None,
             search,
             source_search: search::Search::new(window, cx),
             option_search,
             tabs: vec![],
+            edits: HashMap::new(),
             restoring: false,
             tab_scroll: ScrollHandle::new(),
             active: 0,
@@ -236,13 +272,18 @@ impl Workspace {
             sequence: 0,
             error,
             syntax: Arc::new(runner::Hurlfmt::default()),
-            pending: HashSet::new(),
+            pending: HashMap::new(),
             opening: None,
             revisions: HashMap::new(),
         };
         ui.theme(window, cx);
         ui.restore_tabs(window, cx);
         cx.observe_self(|ui, _| ui.remember_tabs()).detach();
+        cx.observe_in(&cx.entity(), window, |ui, _, w, cx| {
+            ui.sync_assists(w, cx);
+            ui.schedule_edits(w, cx);
+        })
+        .detach();
         for path in ui.settings.collections.clone() {
             ui.scan(path, window, cx);
         }
@@ -255,6 +296,11 @@ impl Workspace {
             if ui.read(cx).quitting {
                 return false;
             }
+            ui.update(cx, |ui, cx| {
+                for index in 0..ui.tabs.len() {
+                    ui.flush_pending(index, window, cx);
+                }
+            });
             if !ui
                 .read(cx)
                 .tabs
@@ -265,7 +311,7 @@ impl Workspace {
             }
             let answer = window.prompt(
                 PromptLevel::Warning,
-                "Stop all runs, discard changes and quit Hurl UI?",
+                "Stop active runs, discard any edits that could not be saved and quit Hurl UI?",
                 None,
                 &["Cancel", "Quit"],
                 cx,
@@ -309,6 +355,8 @@ impl Workspace {
             theme.ring = rgb(if dark { 0xff689d } else { 0xbf1257 }).into();
             theme.success = rgb(if dark { 0x54d9ac } else { 0x006c50 }).into();
             theme.info = rgb(if dark { 0x79baff } else { 0x1857ae }).into();
+            theme.button_info = theme.info.opacity(0.16);
+            theme.button_info_foreground = theme.info;
             theme.danger = rgb(if dark { 0xff8895 } else { 0xb42339 }).into();
             theme.button_primary = rgb(0xc9165b).into();
             theme.button_primary_hover = rgb(0xdf1a68).into();
@@ -398,7 +446,7 @@ impl Workspace {
                                     target: Target::Folder,
                                 };
                                 ui.prompt = Some(Prompt {
-                                    op: Operation::NewCollection,
+                                    op: Operation::NewRoot,
                                     row,
                                     input: editor::field("", "Name", window, cx),
                                     snapshot: None,
@@ -419,9 +467,7 @@ impl Workspace {
 
     fn pick_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
         let tab = self.tabs.get(self.active).ok_or("Select a request")?;
-        let Document::Entry(form) = &tab.document else {
-            return Err("Select a request".into());
-        };
+        let form = tab.form().ok_or("Select a request")?;
         let body = form.body.clone();
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -436,11 +482,11 @@ impl Workspace {
                     Ok(Some(paths)) => {
                         let Some(path)=paths.first() else {return};
                         for tab in &mut ui.tabs {
-                            if let Document::Entry(form)=&mut tab.document && form.body==body {
+                            if tab.form().is_some_and(|form| form.body == body) {
                                 let (value,outside)=collection::body_file_path(&tab.path,&path.to_string_lossy());
                                 body.update(cx,|s,cx| {s.set_highlighter("text",cx); s.set_value(value,w,cx);});
-                                form.entry.body.mode="file".into();
-                                tab.dirty.set(true);
+                                tab.edit_form().entry.body.mode="file".into();
+                                tab.form_dirty().set(true);
                                 if outside { ui.error=Some("Outside the request directory: check --file-root before sending".into()); }
                                 break;
                             }
@@ -538,6 +584,10 @@ impl Workspace {
                             return;
                         }
                     };
+                    let key = Key::Hurl(path.clone());
+                    if ui.edits.get(&key).is_some_and(|history| !history.matches_text(&raw)) {
+                        ui.edits.remove(&key);
+                    }
                     for tab in ui
                         .tabs
                         .iter_mut()
@@ -548,13 +598,14 @@ impl Workspace {
                         }
                         if tab.dirty.get() {
                             tab.warning = Some(
-                                "Changed on disk. Save is blocked; copy your edits or reload."
+                                "Changed on disk. Autosave paused; copy your edits or reopen the file."
                                     .into(),
                             );
                             continue;
                         }
                         match &mut tab.document {
                             Document::File(state) => {
+                                tab.assist = None;
                                 state.update(cx, |s, cx| s.set_value(raw.clone(), window, cx));
                                 tab.check_draft(
                                     ui.syntax.clone(),
@@ -603,11 +654,7 @@ impl Workspace {
         self.selected = Some(row.clone());
         self.prompt = None;
         if row.target != Target::Folder {
-            self.open_file(row.clone(), None, window, cx);
-        }
-        if !matches!(row.target, Target::Entry(_)) && self.search.read(cx).value().trim().is_empty()
-        {
-            self.toggle_node(&row, cx);
+            self.open_file(row, OpenAction::View(None), window, cx);
         }
         cx.notify();
     }
@@ -641,8 +688,14 @@ impl Workspace {
             path: row.path.clone(),
             title,
             document: doc,
+            assist: None,
+            assist_enabled: true,
+            request_lines: OnceCell::new(),
             original,
             dirty,
+            staged: Vec::new(),
+            autosave: None,
+            save_error: None,
             results: Results::default(),
             running: None,
             message: "Ready".into(),
@@ -655,19 +708,24 @@ impl Workspace {
     fn open_file(
         &mut self,
         row: Row,
-        line: Option<usize>,
+        action: OpenAction,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.flush_pending(self.active, window, cx);
         let title = row.tab_title();
         if self.activate(&title) {
-            self.reveal_match(line, window, cx);
+            self.after_open(action, window, cx);
             return;
         }
-        self.opening = Some((title.clone(), line));
-        if !self.pending.insert(title.clone()) {
+        self.opening = Some(title.clone());
+        if let Some(pending) = self.pending.get_mut(&title) {
+            if !matches!(pending, OpenAction::Run) {
+                *pending = action;
+            }
             return;
         }
+        self.pending.insert(title.clone(), action);
         let target = row.clone();
         let syntax = self.syntax.clone();
         let binary = self.settings.prefs.hurl_path.clone();
@@ -675,19 +733,28 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |ui, window, cx| {
-                ui.pending.remove(&title);
-                let Some((opening, line)) = &ui.opening else {
+                let Some(action) = ui.pending.remove(&title) else {
                     return;
                 };
-                if opening != &title || !ui.settings.collections.contains(&row.root) {
+                let foreground = ui.opening.as_ref() == Some(&title);
+                if foreground {
+                    ui.opening = None;
+                }
+                if !ui.settings.collections.contains(&row.root)
+                    || (!foreground && !matches!(action, OpenAction::Run))
+                {
                     return;
                 }
-                let line = *line;
-                ui.opening = None;
                 match result {
                     Ok(loaded) => {
+                        let previous = ui.active;
                         ui.push_loaded(&row, loaded, window, cx);
-                        ui.reveal_match(line, window, cx);
+                        ui.after_open(action, window, cx);
+                        // A requested run survives navigation without stealing the new tab's focus.
+                        if !foreground {
+                            ui.active = previous;
+                            ui.tab_scroll.scroll_to_item(previous);
+                        }
                     }
                     Err(e) => ui.error = Some(e),
                 }
@@ -697,6 +764,83 @@ impl Workspace {
         .detach();
     }
 
+    fn after_open(&mut self, action: OpenAction, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            OpenAction::View(line) => self.reveal_match(line, window, cx),
+            OpenAction::Expand(section) => {
+                if let Document::Entry(form) = &mut self.tabs[self.active].document {
+                    form.section = section;
+                }
+                self.sync_selection();
+            }
+            OpenAction::Run => {
+                if self.tabs[self.active].running.is_none()
+                    && let Err(error) = self.run(window, cx)
+                {
+                    self.error = Some(error);
+                }
+            }
+        }
+    }
+
+    fn open_raw_request(
+        &mut self,
+        index: usize,
+        action: OpenAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.save_tab(self.active, window, cx)?;
+        let tab = &self.tabs[self.active];
+        if !matches!(tab.document, Document::File(_))
+            || collection::read_text(&tab.path)? != tab.original
+        {
+            return Err("File changed on disk. Reopen it before selecting a request.".into());
+        }
+        let row = Row {
+            root: tab.root.clone(),
+            path: tab.path.clone(),
+            target: Target::Entry(index),
+            method: None,
+            text: basename(&tab.path).into(),
+            depth: Path::new(&tab.path).components().count()
+                - Path::new(&tab.root).components().count()
+                + 1,
+        };
+        self.selected = Some(row.clone());
+        self.open_file(row, action, window, cx);
+        Ok(())
+    }
+
+    fn run_from_tree(
+        &mut self,
+        row: &Row,
+        mode: RunMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.prompt = None;
+        self.selected = Some(row.clone());
+        if row.target != Target::Folder {
+            self.open_file(row.clone(), OpenAction::Run, window, cx);
+        } else {
+            let title = format!("{} runner", row.path);
+            if !self.activate(&title) {
+                self.push(
+                    row,
+                    title,
+                    Document::Runner,
+                    String::new(),
+                    Dirty::default(),
+                );
+            }
+            if self.tabs[self.active].running.is_none() {
+                self.run_with_mode(mode, window, cx)?;
+            }
+        }
+        Ok(())
+    }
+
     fn edit_entry(
         &mut self,
         row: &Row,
@@ -704,6 +848,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        self.flush_pending(self.active, window, cx);
         let title = format!("{} #new", row.path);
         if self.activate(&title) {
             self.sync_selection();
@@ -723,7 +868,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let dirty = Dirty::default();
-        dirty.set(true);
+        dirty.set(!entry.url.trim().is_empty());
         let form = Form::new(
             Entry { index: 0, ..entry },
             editor::FormHints::from_entries(&hurlfile::parse(&original), 0),
@@ -900,59 +1045,69 @@ impl Workspace {
         Ok(())
     }
 
-    fn save(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
-        let Some(tab) = self.tabs.get(self.active) else {
-            return Ok(());
-        };
-        if !tab.dirty.get() {
-            return Ok(());
-        }
+    fn commit(
+        &mut self,
+        index: usize,
+        version: &Version,
+        restore: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let tab = &self.tabs[index];
         if matches!(tab.document, Document::Entry(_) | Document::File(_))
             && self
                 .tabs
                 .iter()
                 .filter_map(|t| t.running.as_ref())
+                .flat_map(|run| run.active.values())
                 .any(|r| r.file == tab.path)
         {
             return Err("Wait for this file's run to finish before saving changes".into());
         }
-        let tab = &mut self.tabs[self.active];
+        let tab = &mut self.tabs[index];
         let dir = &self.core.config_dir;
-        let mut entry_save = None;
-        match &mut tab.document {
-            Document::Preferences {
-                path,
-                args,
-                options,
-            } => {
+        let mut before = None;
+        match (&mut tab.document, version) {
+            (
+                Document::Preferences { .. },
+                Version::Preferences {
+                    path,
+                    args,
+                    options,
+                    verbosity,
+                },
+            ) => {
                 if let Some(error) = &self.settings_error {
                     return Err(error.clone());
                 }
-                let values = editor::option_values(options, cx)?;
-                let prefs = &mut self.settings.prefs;
-                prefs.hurl_path = path.read(cx).value().trim().into();
-                prefs.extra_args = args.read(cx).value().to_string();
-                prefs.options = values;
-                self.settings.save(dir)?;
+                if Settings::load(dir)?.prefs != self.settings.prefs {
+                    return Err(
+                        "Preferences changed on disk. Restart to load the external edits.".into(),
+                    );
+                }
+                let mut prefs = self.settings.prefs.clone();
+                prefs.hurl_path.clone_from(path);
+                prefs.extra_args.clone_from(args);
+                prefs.options.clone_from(options);
+                prefs.verbosity.clone_from(verbosity);
+                let old = std::mem::replace(&mut self.settings.prefs, prefs);
+                if let Err(error) = self.settings.save(dir) {
+                    self.settings.prefs = old;
+                    return Err(error);
+                }
                 self.syntax.forget();
             }
-            Document::Options(editor) => {
+            (Document::Options(_), Version::Options(values)) => {
                 if editor::read_options(&tab.path)? != tab.original {
                     return Err("Options changed on disk".into());
                 }
-                let values = editor::option_values(editor, cx)?;
-                collection::save_options(&tab.path, &values)?;
+                collection::save_options(&tab.path, values)?;
                 if let Some(folder) = self.folders.get_mut(&tab.root) {
-                    model::update_options(folder, &tab.path, values);
+                    model::update_options(folder, &tab.path, values.clone());
                 }
                 tab.original = editor::read_options(&tab.path)?;
             }
-            Document::Environment {
-                name,
-                rows,
-                original,
-                ..
-            } => {
+            (Document::Environment { name, original, .. }, Version::Environment(values)) => {
                 let current = collection::environments(dir, &tab.root)
                     .into_iter()
                     .find(|env| env.name == *name)
@@ -960,21 +1115,7 @@ impl Workspace {
                 if current.variables != *original {
                     return Err("Environment changed on disk".into());
                 }
-                let values: Vec<_> = rows.iter().map(|row| row.variable(cx)).collect();
-                if values
-                    .iter()
-                    .any(|v| v.name.trim().is_empty() && !v.value.is_empty())
-                {
-                    return Err("Missing variable name".into());
-                }
-                let mut names = HashSet::new();
-                for variable in &values {
-                    let key = variable.name.trim();
-                    if !key.is_empty() && !names.insert(key) {
-                        return Err(format!("Duplicate variable: {key}"));
-                    }
-                }
-                collection::save_environment(dir, &tab.root, name, &values)?;
+                collection::save_environment(dir, &tab.root, name, values)?;
                 let environments = collection::environments(dir, &tab.root);
                 *original = environments
                     .iter()
@@ -986,27 +1127,30 @@ impl Workspace {
                     folder.environments = environments;
                 }
             }
-            Document::Runner => return Ok(()),
-            _ => {
+            (Document::File(_) | Document::Entry(_), Version::Hurl(text)) => {
                 let current = collection::read_text(&tab.path)?;
                 if current != tab.original {
                     return Err(
-                        "File changed on disk. Save blocked to protect external edits.".into(),
+                        "File changed on disk. Reopen it to load the external edits.".into(),
                     );
                 }
-                let source = tab.document.source(&current, cx)?;
-                collection::write_text(&tab.path, &source)?;
+                let source = text.to_string();
+                if source != current {
+                    collection::write_text(&tab.path, &source)?;
+                }
                 self.revisions.remove(&tab.path);
-                if let Document::Entry(form) = &mut tab.document {
+                before = Some(current);
+                if restore {
+                    tab.refresh_hurl(&source, window, cx);
+                } else if let Document::Entry(form) = &mut tab.document {
                     let index = if form.entry.index == 0 {
                         hurlfile::parse(&source).len()
                     } else {
                         form.entry.index
                     };
-                    form.entry = form.read(cx)?;
+                    form.entry = form.read(&editor::Inputs::live(cx))?;
                     form.entry.index = index;
                     tab.title = format!("{} #{index}", tab.path);
-                    entry_save = Some((current, index));
                 }
                 tab.original = source;
                 tab.warning = None;
@@ -1039,28 +1183,32 @@ impl Workspace {
                 })
                 .detach();
             }
+            _ => return Err("Edit does not belong to this document".into()),
+        }
+        if restore && before.is_none() {
+            tab.restore_controls(&self.settings.prefs, window, cx)?;
         }
         tab.dirty.set(false);
-        tab.message = format!("Saved {}", basename(&tab.title));
-        if let Some((before, index)) = entry_save {
-            // A checked splice only changes one entry. Sibling drafts based on
-            // the same revision can safely save against the new source.
+        tab.save_error = None;
+        tab.message = format!("Autosaved {}", basename(&tab.title));
+        if let Some(before) = before {
             let (path, source) = (tab.path.clone(), tab.original.clone());
-            for sibling in &mut self.tabs {
-                if sibling.path == path
+            for (other, sibling) in self.tabs.iter_mut().enumerate() {
+                if other != index
+                    && sibling.path == path
                     && sibling.original == before
-                    && let Document::Entry(form) = &sibling.document
-                    && form.entry.index != index
+                    && !sibling.dirty.get()
                 {
-                    sibling.original.clone_from(&source);
+                    sibling.refresh_hurl(&source, window, cx);
                 }
             }
         }
         Ok(())
     }
 
-    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get(self.active) else {
+    fn close(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_pending(index, window, cx);
+        let Some(tab) = self.tabs.get(index) else {
             return;
         };
         if tab.running.is_some() {
@@ -1069,8 +1217,8 @@ impl Workspace {
             let title = tab.title.clone();
             let answer = window.prompt(
                 PromptLevel::Warning,
-                "Discard unsaved changes?",
-                Some(&title),
+                "Could not save changes. Discard them?",
+                tab.save_error.as_deref(),
                 &["Cancel", "Discard"],
                 cx,
             );
@@ -1090,7 +1238,7 @@ impl Workspace {
             })
             .detach();
         } else {
-            self.remove_tab(self.active);
+            self.remove_tab(index);
         }
         cx.notify();
     }
@@ -1099,9 +1247,10 @@ impl Workspace {
         self.tabs.remove(index);
         if self.active > index {
             self.active -= 1;
+        } else if self.active == index {
+            self.active = self.active.min(self.tabs.len().saturating_sub(1));
+            self.sync_selection();
         }
-        self.active = self.active.min(self.tabs.len().saturating_sub(1));
-        self.sync_selection();
     }
 
     fn sync_selection(&mut self) {
@@ -1137,6 +1286,15 @@ impl Workspace {
     }
 
     fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        self.run_with_mode(RunMode::Sequential, window, cx)
+    }
+
+    fn run_with_mode(
+        &mut self,
+        mode: RunMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         if self.quitting
             || self
                 .tabs
@@ -1153,7 +1311,34 @@ impl Workspace {
         }) {
             return Err("Select a request or file".into());
         }
-        self.save(cx)?;
+        let active = &self.tabs[self.active];
+        let folder_run = matches!(active.document, Document::Runner);
+        let relevant = |tab: &Tab| match &tab.document {
+            Document::File(_) | Document::Entry(_) => {
+                tab.path == active.path
+                    || (folder_run && Path::new(&tab.path).starts_with(&active.path))
+            }
+            Document::Options(_) => {
+                Path::new(&active.path).starts_with(&tab.path)
+                    || (folder_run && Path::new(&tab.path).starts_with(&active.path))
+            }
+            Document::Environment { name, .. } => {
+                tab.root == active.root && self.settings.active_env.get(&tab.root) == Some(name)
+            }
+            Document::Preferences { .. } => true,
+            _ => false,
+        };
+        let pending: Vec<_> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, tab)| tab.dirty.get() && relevant(tab))
+            .map(|(index, _)| index)
+            .collect();
+        for index in pending {
+            self.save_tab(index, window, cx)
+                .map_err(|error| format!("{}: {error}", basename(&self.tabs[index].title)))?;
+        }
         let tab = self
             .tabs
             .get_mut(self.active)
@@ -1169,6 +1354,9 @@ impl Workspace {
                 paths.push(tab.path.clone());
                 None
             }
+            Document::Entry(f) if f.entry.index == 0 => {
+                return Err("Enter a request URL first".into());
+            }
             Document::Entry(f) => {
                 paths.push(tab.path.clone());
                 Some(f.entry.index)
@@ -1183,9 +1371,15 @@ impl Workspace {
         {
             return Err("Request changed on disk. Reopen it before sending.".into());
         }
+        let limit = if folder_run && mode == RunMode::Parallel {
+            self.settings.folder_jobs(folder, &tab.path)?
+        } else {
+            1
+        };
         let queue = paths
             .iter()
             .map(|path| self.settings.request(folder, path, index))
+            .enumerate()
             .collect();
         tab.results = Results::default();
         if matches!(tab.document, Document::Runner) {
@@ -1201,9 +1395,10 @@ impl Workspace {
                 .collect();
         }
         tab.running = Some(Running {
-            id: String::new(),
-            file: String::new(),
+            active: HashMap::new(),
             queue,
+            limit,
+            started: std::time::Instant::now(),
             stopping: false,
         });
         self.next(self.active, window, cx);
@@ -1213,25 +1408,52 @@ impl Workspace {
     fn next(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let tab = &mut self.tabs[index];
         let Some(run) = &mut tab.running else { return };
-        let Some(mut request) = run.queue.pop_front() else {
+        if run.active.is_empty() && run.queue.is_empty() {
             tab.running = None;
             if matches!(tab.document, Document::Runner) {
                 tab.message = tab.results.folder_summary();
             }
             return;
-        };
-        self.sequence += 1;
-        run.id = self.sequence.to_string();
-        run.file.clone_from(&request.file);
-        tab.message = format!(
-            "Running {} ({} queued)",
-            basename(&run.file),
-            run.queue.len()
-        );
-        let id = run.id.clone();
-        request.run_id.clone_from(&run.id);
+        }
+        while run.active.len() < run.limit {
+            let Some((slot, mut request)) = run.queue.pop_front() else {
+                break;
+            };
+            self.sequence += 1;
+            request.run_id = self.sequence.to_string();
+            run.active.insert(
+                slot,
+                ActiveFile {
+                    id: request.run_id.clone(),
+                    file: request.file.clone(),
+                },
+            );
+            Self::launch(&self.core, slot, request, window, cx);
+        }
+        if !run.stopping {
+            tab.message = if run.limit > 1 {
+                format!(
+                    "Parallel: {} running ({} queued)",
+                    run.active.len(),
+                    run.queue.len()
+                )
+            } else {
+                let file = &run.active.values().next().unwrap().file;
+                format!("Running {} ({} queued)", basename(file), run.queue.len())
+            };
+        }
+    }
+
+    fn launch(
+        core: &Ctx,
+        slot: usize,
+        request: runner::RunRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = request.run_id.clone();
         let file = request.file.clone();
-        let execute = self.core.prepare_run(request);
+        let execute = core.prepare_run(request);
         let task = cx.background_spawn(async move {
             execute().unwrap_or_else(|error| {
                 json!({
@@ -1243,23 +1465,35 @@ impl Workspace {
             let report = task.await;
             let _ = this.update_in(cx, |ui, window, cx| {
                 // Other tabs may have closed while this worker was running.
-                let Some(index) = ui
-                    .tabs
-                    .iter()
-                    .position(|tab| tab.running.as_ref().is_some_and(|r| r.id == id))
-                else {
+                let Some(index) = ui.tabs.iter().position(|tab| {
+                    tab.running
+                        .as_ref()
+                        .and_then(|r| r.active.get(&slot))
+                        .is_some_and(|file| file.id == id)
+                }) else {
                     return;
                 };
+                let tab = &mut ui.tabs[index];
+                let run = tab.running.as_mut().unwrap();
+                let completed = run.active.remove(&slot).unwrap();
                 if ui.quitting {
-                    ui.tabs[index].running = None;
+                    if run.active.is_empty() {
+                        tab.running = None;
+                    }
                     if !ui.has_runs() {
                         window.remove_window();
                     }
                     return;
                 }
-                ui.tabs[index].message = crate::results::summary(&report);
-                ui.tabs[index].results.push(report, window, cx);
+                tab.message = crate::results::summary(&report);
+                tab.results.duration_ms = run.started.elapsed().as_millis() as u64;
+                tab.results.insert(slot, report, window, cx);
                 ui.next(index, window, cx);
+                for tab in &ui.tabs {
+                    if tab.path == completed.file && tab.dirty.get() && tab.save_error.is_some() {
+                        tab.dirty.set(true);
+                    }
+                }
                 cx.notify();
             });
         })
@@ -1272,7 +1506,9 @@ impl Workspace {
         {
             run.queue.clear();
             run.stopping = true;
-            self.core.cancel(&run.id);
+            for file in run.active.values() {
+                self.core.cancel(&file.id);
+            }
             tab.message = "Stopping...".into();
         }
     }
@@ -1285,7 +1521,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         if target.root != source.root {
-            return Err("Move within the same collection only".into());
+            return Err("Move within the same open folder only".into());
         }
         let path = Path::new(&source.path);
         let folder = Path::new(&target.path);
@@ -1303,10 +1539,26 @@ impl Workspace {
 
     fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
         let prompt = self.prompt.as_ref().ok_or("No pending operation")?;
-        let row = prompt.row.clone();
-        let op = prompt.op;
         let input = prompt.input.read(cx).value();
-        let value = input.trim();
+        self.apply_operation(
+            prompt.row.clone(),
+            prompt.op,
+            input.trim(),
+            prompt.snapshot.clone().as_deref(),
+            window,
+            cx,
+        )
+    }
+
+    fn apply_operation(
+        &mut self,
+        row: Row,
+        op: Operation,
+        value: &str,
+        snapshot: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         let dir = &self.core.config_dir;
         let env = self
             .settings
@@ -1317,7 +1569,7 @@ impl Workspace {
         if matches!(
             op,
             Operation::RenameEnv | Operation::DeleteEnv | Operation::CloneEnv
-        ) && Some(&env) != prompt.snapshot.as_ref()
+        ) && Some(env.as_str()) != snapshot
         {
             return Err("Selected environment changed. Cancel and try again.".into());
         }
@@ -1331,44 +1583,76 @@ impl Workspace {
         };
         let destructive = matches!(
             op,
-            Operation::Rename | Operation::Delete | Operation::RenameEnv | Operation::DeleteEnv
+            Operation::Delete | Operation::RenameEnv | Operation::DeleteEnv
         );
-        if (destructive || op == Operation::Move)
+        if (destructive || matches!(op, Operation::Move | Operation::Rename))
             && (self.has_runs() || self.tabs.iter().any(|t| affected(t) && t.dirty.get()))
         {
-            return Err("Save your changes and stop active runs first".into());
+            return Err("Resolve pending edits and stop active runs first".into());
         }
+        let mut scan_root = row.root.clone();
         let new_file = match op {
-            Operation::NewCollection => {
+            Operation::NewRoot => {
                 let path = collection::create_collection(&row.path, value)?;
                 self.prompt = None;
                 self.add_folder(path, window, cx);
                 return Ok(());
             }
             Operation::Clone => Some(collection::clone_file(&row.path, value)?),
-            Operation::Move => {
-                let destination = prompt
-                    .snapshot
-                    .as_deref()
-                    .ok_or("Missing move destination")?;
+            Operation::Move | Operation::Rename => {
                 if self.restoring || !self.pending.is_empty() {
                     return Err("Wait for files to finish opening".into());
                 }
                 if !self.settings.collections.contains(&row.root) {
-                    return Err("Collection is no longer open".into());
+                    return Err("Folder is no longer open".into());
                 }
                 if self
                     .settings
                     .collections
                     .iter()
-                    .any(|root| Path::new(root).starts_with(&row.path))
+                    .any(|root| root != &row.root && Path::new(root).starts_with(&row.path))
                 {
-                    return Err("Close nested collections before moving this folder".into());
+                    return Err("Close nested folders before moving or renaming this folder".into());
                 }
                 if Path::new(&row.path).is_dir() != (row.target == Target::Folder) {
-                    return Err("The item changed on disk. Refresh the collection.".into());
+                    return Err("The item changed on disk. Refresh the folder.".into());
                 }
-                let moved = collection::move_path(&row.root, &row.path, destination)?;
+                let moved = if op == Operation::Move {
+                    let destination = snapshot.ok_or("Missing move destination")?;
+                    let path = collection::move_path(&row.root, &row.path, destination)?;
+                    self.settings.expanded.insert(destination.to_owned(), true);
+                    path
+                } else {
+                    collection::check_collection_path(Path::new(&row.root), Path::new(&row.path))?;
+                    if row.target == Target::Folder {
+                        let destination = Path::new(&row.path).with_file_name(value);
+                        if self
+                            .settings
+                            .collections
+                            .iter()
+                            .any(|root| Path::new(root).starts_with(&destination))
+                        {
+                            return Err("The destination is already open".into());
+                        }
+                        collection::rename_folder(dir, &row.path, value)?
+                    } else {
+                        collection::rename_path(&row.path, value)?
+                    }
+                };
+                if row.depth == 0 {
+                    self.core.unwatch(&row.root);
+                    self.scans.remove(&row.root);
+                    self.folders.remove(&row.root);
+                    for root in &mut self.settings.collections {
+                        if root == &row.root {
+                            root.clone_from(&moved);
+                        }
+                    }
+                    if let Some(env) = self.settings.active_env.remove(&row.root) {
+                        self.settings.active_env.insert(moved.clone(), env);
+                    }
+                    scan_root.clone_from(&moved);
+                }
                 let relocate = |path: &str| {
                     let suffix = Path::new(path).strip_prefix(&row.path).ok()?;
                     Some(if suffix.as_os_str().is_empty() {
@@ -1380,7 +1664,21 @@ impl Workspace {
                             .into_owned()
                     })
                 };
+                self.edits = std::mem::take(&mut self.edits)
+                    .into_iter()
+                    .map(|(mut key, history)| {
+                        if let Some(path) = key.path()
+                            && let Some(new) = relocate(path)
+                        {
+                            key.relocate(new);
+                        }
+                        (key, history)
+                    })
+                    .collect();
                 for tab in &mut self.tabs {
+                    if tab.root == row.root {
+                        tab.root.clone_from(&scan_root);
+                    }
                     if let Some(path) = relocate(&tab.path) {
                         tab.title = tab.title.replacen(&tab.path, &path, 1);
                         tab.path = path;
@@ -1393,10 +1691,15 @@ impl Workspace {
                     .into_iter()
                     .map(|(path, open)| (relocate(&path).unwrap_or(path), open))
                     .collect();
-                expanded.insert(destination.to_owned(), true);
                 if let Some(selected) = &mut self.selected
                     && let Some(path) = relocate(&selected.path)
                 {
+                    if selected.root == row.root {
+                        selected.root.clone_from(&scan_root);
+                    }
+                    if !matches!(selected.target, Target::Entry(_)) {
+                        selected.text = basename(&path).into();
+                    }
                     selected.depth = Path::new(&path).components().count()
                         - Path::new(&selected.root).components().count()
                         + usize::from(matches!(selected.target, Target::Entry(_)));
@@ -1405,24 +1708,38 @@ impl Workspace {
                 self.source_search.invalidate();
                 None
             }
-            Operation::Rename => {
-                collection::rename_path(&row.path, value)?;
-                None
-            }
             Operation::Delete => {
+                if self.restoring || !self.pending.is_empty() {
+                    return Err("Wait for files to finish opening".into());
+                }
                 if let Target::Entry(index) = row.target {
                     let text = collection::read_text(&row.path)?;
-                    if Some(&text) != prompt.snapshot.as_ref() {
+                    if Some(text.as_str()) != snapshot {
                         return Err("File changed on disk".into());
                     }
-                    collection::write_text(&row.path, &hurlfile::delete_entry(&text, index)?)?;
+                    let next = hurlfile::delete_entry(&text, index)?;
+                    collection::write_text(&row.path, &next)?;
+                    self.edits
+                        .entry(Key::Hurl(row.path.clone()))
+                        .or_default()
+                        .record(vec![
+                            Version::Hurl(text.as_str().into()),
+                            Version::Hurl(next.as_str().into()),
+                        ]);
                 } else if row.depth == 0 {
                     self.core.unwatch(&row.root);
                     self.scans.remove(&row.root);
                     self.settings.collections.retain(|p| p != &row.root);
                     self.folders.remove(&row.root);
                 } else {
+                    if Path::new(&row.path).is_dir() != (row.target == Target::Folder) {
+                        return Err("The item changed on disk. Refresh the folder.".into());
+                    }
                     collection::delete_path(&row.path)?;
+                    self.edits.retain(|key, _| {
+                        !key.path()
+                            .is_some_and(|path| Path::new(path).starts_with(&row.path))
+                    });
                 }
                 None
             }
@@ -1430,7 +1747,7 @@ impl Workspace {
                 if op == Operation::CloneEnv {
                     if self.tabs.iter().any(|t| t.root == row.root && t.dirty.get()
                         && matches!(&t.document, Document::Environment {name, ..} if name == &env)) {
-                        return Err("Save the source environment before duplicating it".into());
+                        return Err("Resolve pending edits before duplicating this environment".into());
                     }
                     collection::duplicate_environment(dir, &row.root, &env, value)?;
                 } else {
@@ -1443,6 +1760,13 @@ impl Workspace {
             }
             Operation::RenameEnv => {
                 collection::rename_environment(dir, &row.root, &env, value)?;
+                if let Some(history) = self
+                    .edits
+                    .remove(&Key::Environment(row.root.clone(), env.clone()))
+                {
+                    self.edits
+                        .insert(Key::Environment(row.root.clone(), value.into()), history);
+                }
                 self.settings
                     .active_env
                     .insert(row.root.clone(), value.into());
@@ -1450,6 +1774,8 @@ impl Workspace {
             }
             Operation::DeleteEnv => {
                 collection::delete_environment(dir, &row.root, &env)?;
+                self.edits
+                    .remove(&Key::Environment(row.root.clone(), env.clone()));
                 self.settings.active_env.remove(&row.root);
                 None
             }
@@ -1465,13 +1791,19 @@ impl Workspace {
             }
         };
         if destructive {
+            let removed_before = self
+                .tabs
+                .iter()
+                .take(self.active)
+                .filter(|t| affected(t))
+                .count();
             self.tabs.retain(|t| !affected(t));
-            self.active = self.active.min(self.tabs.len().saturating_sub(1));
+            self.active = (self.active - removed_before).min(self.tabs.len().saturating_sub(1));
             self.selected = None;
             self.sync_selection();
         }
         self.persist();
-        self.scan(row.root.clone(), window, cx);
+        self.scan(scan_root, window, cx);
         self.refresh_rows(cx);
         self.prompt = None;
         if let Some(path) = new_file {

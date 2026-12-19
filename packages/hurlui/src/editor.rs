@@ -1,8 +1,10 @@
 mod hurl;
 
 use gpui_kit::component::highlighter::{GrammarConfig, LanguageRegistry};
-use gpui_kit::component::input::{EditorState, InputEvent, InputState, TextareaState};
-use gpui_kit::{App, AppContext, Context, Entity, Window};
+use gpui_kit::component::input::{
+    EditorState, InputEditsEvent, InputEvent, InputState, Rope, TextareaState,
+};
+use gpui_kit::{App, AppContext, Context, Entity, EntityId, Window};
 use hurlui_core::collection::{self, Variable};
 use hurlui_core::hurlfile::{self, Assert, Entry, KeyValue};
 use hurlui_core::options;
@@ -32,6 +34,37 @@ pub use hurl::{METHODS, QUERIES, diagnose};
 pub type Field = Entity<InputState>;
 pub type Code = Entity<EditorState>;
 
+// Several keystrokes can be dispatched before GPUI notifies observers. Use
+// the event's own text for the changed control, not its later live value.
+pub struct Inputs<'a> {
+    pub cx: &'a App,
+    pub change: Option<(EntityId, &'a Rope)>,
+}
+
+impl<'a> Inputs<'a> {
+    pub fn live(cx: &'a App) -> Self {
+        Self { cx, change: None }
+    }
+}
+
+impl Inputs<'_> {
+    fn text<'a>(&'a self, id: EntityId, current: &'a Rope) -> &'a Rope {
+        match self.change {
+            Some((field, value)) if field == id => value,
+            _ => current,
+        }
+    }
+
+    pub fn field(&self, field: &Field) -> String {
+        self.text(field.entity_id(), field.read(self.cx).text())
+            .to_string()
+    }
+
+    pub fn code<'a>(&'a self, code: &'a Code) -> &'a Rope {
+        self.text(code.entity_id(), code.read(self.cx).text())
+    }
+}
+
 pub fn field(text: &str, placeholder: &str, window: &mut Window, cx: &mut App) -> Field {
     cx.new(|cx| {
         InputState::new(window, cx)
@@ -55,26 +88,44 @@ pub fn code(text: String, language: &str, window: &mut Window, cx: &mut App) -> 
 }
 
 #[derive(Clone, Default)]
-pub struct Dirty(Rc<Cell<bool>>);
+pub struct Dirty {
+    pending: Rc<Cell<bool>>,
+    changed: Rc<Cell<bool>>,
+}
 
 impl Dirty {
     pub fn get(&self) -> bool {
-        self.0.get()
+        self.pending.get()
     }
     pub fn set(&self, dirty: bool) {
-        self.0.set(dirty);
+        self.pending.set(dirty);
+        self.changed.set(dirty);
+    }
+    pub fn take_change(&self) -> bool {
+        self.changed.replace(false)
+    }
+    pub fn same_document(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.pending, &other.pending)
     }
 
-    fn track<T: gpui_kit::EventEmitter<InputEvent> + 'static>(
+    fn track<T: gpui_kit::EventEmitter<InputEditsEvent> + 'static>(
         &self,
         input: &Entity<T>,
         cx: &mut Context<Workspace>,
     ) {
         let dirty = self.clone();
-        cx.subscribe(input, move |_, _, event, cx| {
-            if matches!(event, InputEvent::Change) && !dirty.0.replace(true) {
-                cx.notify();
+        cx.subscribe(input, move |ui, field, event: &InputEditsEvent, cx| {
+            if let Some((_, text)) = event.edits().last() {
+                ui.stage_input(
+                    &dirty,
+                    Inputs {
+                        cx,
+                        change: Some((field.entity_id(), text)),
+                    },
+                );
             }
+            dirty.set(true);
+            cx.notify();
         })
         .detach();
     }
@@ -156,10 +207,14 @@ impl Assertion {
         }
     }
 
-    fn read(&self, cx: &App) -> Result<Option<Assert>, String> {
-        let query = self.query.read(cx).value().trim().to_owned();
-        let predicate = self.predicate.read(cx).value().trim().to_owned();
-        let value = self.value.read(cx).value().trim().to_owned();
+    fn read(&self, inputs: &Inputs) -> Result<Option<Assert>, String> {
+        let query = inputs.field(&self.query).trim().to_owned();
+        let predicate = inputs.field(&self.predicate).trim().to_owned();
+        let value = inputs
+            .text(self.value.entity_id(), self.value.read(inputs.cx).text())
+            .to_string()
+            .trim()
+            .to_owned();
         if query.is_empty() {
             return if predicate.is_empty() && value.is_empty() {
                 Ok(None)
@@ -277,10 +332,10 @@ impl Pair {
         }
     }
 
-    pub fn variable(&self, cx: &App) -> Variable {
+    pub fn variable(&self, inputs: &Inputs) -> Variable {
         Variable {
-            name: self.name.read(cx).value().to_string(),
-            value: self.value.read(cx).value().to_string(),
+            name: inputs.field(&self.name),
+            value: inputs.field(&self.value),
             secret: self.secret,
         }
     }
@@ -370,15 +425,7 @@ impl Form {
             .iter()
             .map(|a| Assertion::new(a, dirty, window, cx))
             .collect();
-        let method = field(&entry.method, "Method", window, cx);
-        let changed = dirty.clone();
-        cx.subscribe(&method, move |_, _, event, cx| {
-            if matches!(event, InputEvent::Change) {
-                changed.set(true);
-                cx.notify();
-            }
-        })
-        .detach();
+        let method = dirty.input(&entry.method, "Method", window, cx);
         Self {
             method,
             url: dirty.input(&entry.url, "Request URL", window, cx),
@@ -395,22 +442,25 @@ impl Form {
         }
     }
 
-    pub fn read(&self, cx: &App) -> Result<Entry, String> {
+    pub fn read(&self, inputs: &Inputs) -> Result<Entry, String> {
         let mut entry = self.entry.clone();
-        entry.url = self.url.read(cx).value().to_string();
-        entry.method = self.method.read(cx).value().to_string();
-        entry.status = self.status.read(cx).value().to_string();
-        entry.version = self.version.read(cx).value().to_string();
-        entry.docs = self.docs.read(cx).value().to_string();
-        entry.response_body = self.expected.read(cx).value().to_string();
-        entry.body.content = self.body.read(cx).value().to_string();
+        entry.url = inputs.field(&self.url);
+        entry.method = inputs.field(&self.method);
+        if entry.method.trim().is_empty() {
+            return Err("Enter a request method".into());
+        }
+        entry.status = inputs.field(&self.status);
+        entry.version = inputs.field(&self.version);
+        entry.docs = inputs.code(&self.docs).to_string();
+        entry.response_body = inputs.code(&self.expected).to_string();
+        entry.body.content = inputs.code(&self.body).to_string();
         if entry.body.mode == "none" && !entry.body.content.is_empty() {
             entry.body.mode = "hurl".into();
         }
         entry.asserts.clear();
         for (i, row) in self.asserts.iter().enumerate() {
             if let Some(assertion) = row
-                .read(cx)
+                .read(inputs)
                 .map_err(|e| format!("Asserts, row {}: {e}", i + 1))?
             {
                 entry.asserts.push(assertion);
@@ -419,7 +469,7 @@ impl Form {
         let read = |section: usize| -> Result<Vec<KeyValue>, String> {
             let mut values = Vec::new();
             for row in &self.pairs[section] {
-                let var = row.variable(cx);
+                let var = row.variable(inputs);
                 if var.name.trim().is_empty() {
                     if !var.value.is_empty() {
                         return Err(format!("{}: missing name", SECTIONS[section]));
@@ -476,11 +526,12 @@ pub enum Document {
         path: Field,
         args: Field,
         options: Code,
+        verbosity: String,
     },
 }
 
-pub fn option_values(editor: &Code, cx: &App) -> Result<Options, String> {
-    let (values, other) = options::parse_file(&editor.read(cx).value());
+pub fn option_values(editor: &Code, inputs: &Inputs) -> Result<Options, String> {
+    let (values, other) = options::parse_file(&inputs.code(editor).to_string());
     if let Some(line) = other.iter().find(|s| !s.trim_start().starts_with('#')) {
         return Err(format!("Invalid or unavailable option: {line}"));
     }
@@ -498,6 +549,7 @@ impl Document {
         Ok(Self::Preferences {
             path: dirty.input(&prefs.hurl_path, "Path to hurl (automatic)", window, cx),
             args: dirty.input(&prefs.extra_args, "Extra arguments", window, cx),
+            verbosity: prefs.verbosity.clone(),
             options: dirty.editor(
                 options::format_file(&prefs.options, &[])?,
                 "text",
@@ -508,21 +560,25 @@ impl Document {
     }
 
     pub fn source(&self, original: &str, cx: &App) -> Result<String, String> {
+        self.source_for(original, &Inputs::live(cx))
+    }
+
+    pub fn source_for(&self, original: &str, inputs: &Inputs) -> Result<String, String> {
         match self {
             Self::File(editor) => {
-                let text = editor.read(cx).value();
+                let text = inputs.code(editor).to_string();
                 Ok(if original.contains("\r\n") {
                     text.replace("\r\n", "\n").replace('\n', "\r\n")
                 } else {
-                    text.to_string()
+                    text
                 })
             }
             Self::Entry(form) => {
-                let entry = form.read(cx)?;
+                let entry = form.read(inputs)?;
                 if entry.index == 0 {
                     hurlfile::insert_entry(original, None, &entry)
                 } else {
-                    hurlfile::replace_entry(original, entry.index, &entry)
+                    hurlfile::edit_draft(original, &entry).map(|(source, _)| source)
                 }
             }
             _ => Err("Not a Hurl document".into()),

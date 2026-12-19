@@ -1,4 +1,4 @@
-use super::{Dirty, Document, Field, Row, Target, Workspace, basename, editor, model};
+use super::{Dirty, Document, Field, OpenAction, Row, Target, Workspace, basename, editor, model};
 use gpui_kit::component::input::{InputEvent, RopeExt};
 use gpui_kit::{AppContext, Context, Task, Window};
 use hurlui_core::collection;
@@ -31,7 +31,7 @@ impl Search {
     pub fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let input = editor::field(
             "",
-            "Search saved .hurl files across all collections",
+            "Search saved .hurl files in all open folders",
             window,
             cx,
         );
@@ -137,9 +137,7 @@ impl Workspace {
         search.task = Some(cx.spawn(async move |this, cx| {
             let (hits, mut status) = work.await;
             if unavailable > 0 {
-                status.push_str(&format!(
-                    " · {unavailable} collections unavailable or loading"
-                ));
+                status.push_str(&format!(" · {unavailable} folders unavailable or loading"));
             }
             let _ = this.update(cx, |ui, cx| {
                 ui.source_search.hits = hits;
@@ -157,7 +155,7 @@ impl Workspace {
     ) -> Result<(), String> {
         let hit = self.source_search.hits.get(index).ok_or("Search again")?;
         if !self.settings.collections.contains(&hit.root) {
-            return Err("Collection closed. Search again.".into());
+            return Err("Folder closed. Search again.".into());
         }
         let row = Row {
             root: hit.root.clone(),
@@ -169,7 +167,7 @@ impl Workspace {
                 - Path::new(&hit.root).components().count(),
         };
         self.selected = Some(row.clone());
-        self.open_file(row, Some(hit.line), w, cx);
+        self.open_file(row, OpenAction::View(Some(hit.line)), w, cx);
         Ok(())
     }
 

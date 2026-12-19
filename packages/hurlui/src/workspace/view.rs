@@ -1,36 +1,40 @@
 use super::{
-    ChangeTheme, CloseTab, CopyPath, CopyQuery, Document, FindRequest, FindSource, Open, Operation,
-    Preferences, Prompt, Row, Save, SendRequest, ShowCommands, StopRun, Target, ToggleLayout,
-    ToggleSidebar, Workspace, basename, editor,
+    ChangeTheme, CloseTab, CopyPath, CopyQuery, Document, FindRequest, FindSource, Open,
+    OpenAction, Operation, Preferences, Prompt, Row, RunMode, Save, SendRequest, ShowCommands,
+    StopRun, Target, ToggleLayout, ToggleSidebar, Workspace, basename, editor,
 };
 use crate::editor::{Dirty, Form, Pair, SECTIONS};
-use crate::results::{self, PANES, Preview, Results};
+use crate::results::{self, PANES, Pane, Preview, Results};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TestSupportExt;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariant, ButtonVariants};
 use gpui_kit::component::command::{Command, CommandItem, CommandState};
-use gpui_kit::component::input::{Editor, Input, Textarea};
+use gpui_kit::component::input::{Editor, GutterColumn, Input, InputHitArea, Redo, Textarea, Undo};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::text::TextView;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::tree::tree;
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, Selectable, Sizable, WindowExt};
 use gpui_kit::prelude::{
     FluentBuilder, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled,
 };
 use gpui_kit::{
-    Action, App, AppContext, ClipboardItem, Context, Div, ElementId, FontWeight, Hsla, IntoElement,
-    Pixels, Render, SharedString, StyledImage, Window, div, img, px, relative, rgb, uniform_list,
+    Action, App, AppContext, ClickEvent, ClipboardItem, Context, Div, ElementId, Focusable,
+    FontWeight, Hsla, IntoElement, MouseButton, Pixels, Render, SharedString, StyledImage, Window,
+    canvas, div, img, point, px, relative, rgb, uniform_list,
 };
 use hurlui_core::{
     collection,
     hurlfile::{self, Entry},
     options,
 };
+use std::rc::Rc;
 
 type Cx<'a> = Context<'a, Workspace>;
 type Outcome = Result<(), String>;
+const TREE_INDENT: Pixels = px(16.);
 
 struct DragLabel(String);
 
@@ -85,6 +89,109 @@ fn tool(
         .icon(icon)
         .tooltip(label)
         .accessibility_label(label)
+}
+
+fn run_button(id: impl Into<ElementId>, label: &'static str, cx: &App) -> Button {
+    Button::new(id)
+        .icon(IconName::Play)
+        .tooltip(label)
+        .accessibility_label(label)
+        .custom(
+            ButtonCustomVariant::new(cx)
+                .hover(cx.theme().success)
+                .hover_foreground(cx.theme().background)
+                .active(cx.theme().success.opacity(0.7)),
+        )
+        .xsmall()
+        .size_full()
+}
+
+fn gutter_runs(code: &editor::Code, lines: Rc<[usize]>, cx: &Cx) -> impl IntoElement {
+    let code = code.clone();
+    let run = Rc::new(cx.listener(|ui, &index: &usize, w, cx| {
+        cx.stop_propagation();
+        ui.perform(w, cx, |ui, w, cx| {
+            ui.open_raw_request(index, OpenAction::Run, w, cx)
+        });
+    }));
+    canvas(
+        move |bounds, w, cx| {
+            let state = code.read(cx);
+            let viewport = state.input_bounds().intersect(&bounds);
+            let height = state.line_height().unwrap_or_default();
+            let range = state.visible_row_range().unwrap_or_default();
+            let start = lines.partition_point(|&line| line < range.start);
+            let end = lines.partition_point(|&line| line < range.end);
+            if start == end {
+                return Vec::new();
+            }
+            // The gutter also contains folding controls and a gap. Only cover the digits.
+            let width = (0..f32::from(state.line_number_width()).ceil() as usize)
+                .rev()
+                .find(|&x| {
+                    let at = point(viewport.left() + px(x as f32), viewport.center().y);
+                    state.hit_test(at).is_some_and(|hit| {
+                        matches!(
+                            hit.area,
+                            InputHitArea::Gutter {
+                                column: Some(GutterColumn::LineNumbers),
+                                ..
+                            }
+                        )
+                    })
+                })
+                .map_or(px(0.), |x| px(x as f32 + 1.));
+            let visible = (start..end)
+                .filter_map(|i| {
+                    let line = lines[i];
+                    let row = state.row_bounds(line)?;
+                    (width > px(0.)
+                        && row.top() >= viewport.top()
+                        && row.top() + height <= viewport.bottom())
+                    .then_some((i + 1, line, row))
+                })
+                .collect::<Vec<_>>();
+            let mut elements = Vec::with_capacity(visible.len());
+            let style = &cx.theme().highlight_theme.style;
+            let gutter_bg = style
+                .editor_gutter_background
+                .or(style.editor_background)
+                .unwrap_or_else(|| cx.theme().input_background());
+            for (index, line, row) in visible {
+                let run = run.clone();
+                let button = run_button(("raw-run", line), "Run request", cx)
+                    .on_click(move |_, w, cx| run(&index, w, cx));
+                let mut overlay = div()
+                    .id(("raw-method", line))
+                    .test_support()
+                    .group("raw-method")
+                    .size_full()
+                    .child(
+                        div()
+                            .invisible()
+                            .group_hover("raw-method", |d| d.visible())
+                            .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .w(width)
+                            .h(height)
+                            .bg(gutter_bg)
+                            .child(button),
+                    )
+                    .into_any_element();
+                overlay.prepaint_as_root(row.origin, row.size.into(), w, cx);
+                elements.push(overlay);
+            }
+            elements
+        },
+        |_, elements, w, cx| {
+            for mut element in elements {
+                element.paint(w, cx);
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
 }
 
 fn caption(label: &'static str, cx: &App) -> Div {
@@ -229,7 +336,7 @@ fn catalog_item(option: &options::OptionSpec, state: &editor::Code, cx: &Cx) -> 
 
 fn title(op: Operation) -> &'static str {
     match op {
-        Operation::NewCollection => "New collection",
+        Operation::NewRoot => "New folder",
         Operation::Rename => "Rename",
         Operation::Move => "Move",
         Operation::Clone => "Duplicate",
@@ -242,15 +349,11 @@ fn title(op: Operation) -> &'static str {
     }
 }
 
-fn edit(tab: &mut super::Tab) -> &mut Form {
-    let Document::Entry(form) = &mut tab.document else {
-        unreachable!("entry controls belong to an entry")
-    };
-    form
-}
-
 fn pairs(ui: &mut Workspace) -> (&mut Vec<Pair>, &Dirty) {
     let tab = &mut ui.tabs[ui.active];
+    if let Some(assist) = &mut tab.assist {
+        return (&mut assist.form.pairs[assist.form.section], &assist.changed);
+    }
     let rows = match &mut tab.document {
         Document::Environment { rows, .. } => rows,
         Document::Entry(form) => &mut form.pairs[form.section],
@@ -307,7 +410,7 @@ fn option_choices(name: &str, ui: &Workspace) -> Vec<String> {
 
 fn variable_choices(ui: &Workspace, mut choices: Vec<String>) -> Vec<String> {
     let mut names = ui.variable_names();
-    if let Document::Entry(form) = &ui.tabs[ui.active].document {
+    if let Some(form) = ui.tabs[ui.active].form() {
         names.extend(form.hints.captures.iter().cloned());
     }
     names.sort();
@@ -333,7 +436,7 @@ fn pair_fields(pair: &Pair, i: usize, section: Option<usize>, cx: &Cx) -> (Input
                 move |cx| {
                     let ui = params.read(cx);
                     let mut names = std::collections::BTreeSet::new();
-                    if let Document::Entry(form) = &ui.tabs[ui.active].document {
+                    if let Some(form) = ui.tabs[ui.active].form() {
                         names.extend(form.hints.parameters.iter().cloned());
                         names.extend(
                             form.pairs[0]
@@ -393,6 +496,7 @@ fn pair_table(
     rows: &[Pair],
     filter: Option<&editor::Field>,
     section: Option<usize>,
+    scroll: Option<&gpui_kit::ScrollHandle>,
     cx: &Cx,
 ) -> impl IntoElement {
     let auth = section == Some(3);
@@ -411,6 +515,7 @@ fn pair_table(
         .flex_1()
         .gap_1()
         .id("values")
+        .when_some(scroll, |panel, scroll| panel.track_scroll(scroll))
         .overflow_y_scroll()
         .child(
             line()
@@ -510,11 +615,16 @@ fn pair_table(
         })
 }
 
-fn assertion_table(form: &Form, cx: &Cx) -> impl IntoElement {
+fn assertion_table(
+    form: &Form,
+    scroll: Option<&gpui_kit::ScrollHandle>,
+    cx: &Cx,
+) -> impl IntoElement {
     column()
         .flex_1()
         .gap_1()
         .id("assertions")
+        .when_some(scroll, |panel, scroll| panel.track_scroll(scroll))
         .overflow_y_scroll()
         .child(
             line()
@@ -591,8 +701,8 @@ fn assertion_table(form: &Form, cx: &Cx) -> impl IntoElement {
                             cx,
                             move |ui, _, _| {
                                 let tab = &mut ui.tabs[ui.active];
-                                edit(tab).asserts.remove(i);
-                                tab.dirty.set(true);
+                                tab.edit_form().asserts.remove(i);
+                                tab.form_dirty().set(true);
                                 Ok(())
                             },
                         )),
@@ -602,10 +712,14 @@ fn assertion_table(form: &Form, cx: &Cx) -> impl IntoElement {
             line().child(
                 button("add-assert", "Add assertion", cx, |ui, w, cx| {
                     let tab = &mut ui.tabs[ui.active];
-                    let row =
-                        editor::Assertion::new(&hurlfile::Assert::default(), &tab.dirty, w, cx);
+                    let row = editor::Assertion::new(
+                        &hurlfile::Assert::default(),
+                        tab.form_dirty(),
+                        w,
+                        cx,
+                    );
                     row.query.update(cx, |state, cx| state.focus(w, cx));
-                    edit(tab).asserts.push(row);
+                    tab.edit_form().asserts.push(row);
                     Ok(())
                 })
                 .icon(IconName::Plus)
@@ -614,11 +728,32 @@ fn assertion_table(form: &Form, cx: &Cx) -> impl IntoElement {
         )
 }
 
-fn form_view(form: &Form, cx: &Cx) -> Div {
+fn request_fields(tools: Div, form: &Form, cx: &App) -> Div {
+    tools.child(method_field(&form.method, cx)).child(
+        div()
+            .flex_1()
+            .min_w_0()
+            .child(Input::new(&form.url).id("url").aria_label("URL")),
+    )
+}
+
+fn form_view(form: &Form, scroll: Option<&gpui_kit::ScrollHandle>, cx: &Cx) -> Div {
     let mut panel = column()
         .size_full()
         .p_3()
-        .child(caption("REQUEST", cx))
+        .child(if scroll.is_some() {
+            let index = form.entry.index;
+            let section = form.section;
+            request_fields(line().flex_none(), form, cx).child(tool(
+                "expand-request",
+                IconName::Maximize2,
+                "Open request in tab",
+                cx,
+                move |ui, w, cx| ui.open_raw_request(index, OpenAction::Expand(section), w, cx),
+            ))
+        } else {
+            caption("REQUEST", cx)
+        })
         .child(
             line()
                 .gap_0()
@@ -639,7 +774,7 @@ fn form_view(form: &Form, cx: &Cx) -> Div {
                         format!("{label} {count}")
                     };
                     button(("section", i), title, cx, move |ui, _, _| {
-                        edit(&mut ui.tabs[ui.active]).section = i;
+                        ui.tabs[ui.active].edit_form().section = i;
                         Ok(())
                     })
                     .ghost()
@@ -651,15 +786,15 @@ fn form_view(form: &Form, cx: &Cx) -> Div {
     match form.section {
         3 => {
             panel = panel
-                .child(pair_table(&form.pairs[3], None, Some(3), cx))
+                .child(pair_table(&form.pairs[3], None, Some(3), scroll, cx))
                 .child(button(
                     "bearer",
                     "Bearer token in Headers",
                     cx,
                     |ui, w, cx| {
                         let tab = &mut ui.tabs[ui.active];
-                        let dirty = tab.dirty.clone();
-                        let form = edit(tab);
+                        let dirty = tab.form_dirty().clone();
+                        let form = tab.edit_form();
                         let headers = &mut form.pairs[1];
                         if !headers.iter().any(|p| {
                             p.name
@@ -693,8 +828,8 @@ fn form_view(form: &Form, cx: &Cx) -> Div {
                                 .map(|mode| {
                                     button(mode, mode, cx, move |ui, w, cx| {
                                         let tab = &mut ui.tabs[ui.active];
-                                        tab.dirty.set(true);
-                                        let form = edit(tab);
+                                        tab.form_dirty().set(true);
+                                        let form = tab.edit_form();
                                         form.entry.body.mode = mode.into();
                                         form.body.update(cx, |state, cx| {
                                             if mode == "none" {
@@ -711,8 +846,8 @@ fn form_view(form: &Form, cx: &Cx) -> Div {
                         .child(
                             button("fenced", "Fenced", cx, |ui, _, _| {
                                 let tab = &mut ui.tabs[ui.active];
-                                tab.dirty.set(true);
-                                let body = &mut edit(tab).entry.body;
+                                tab.form_dirty().set(true);
+                                let body = &mut tab.edit_form().entry.body;
                                 body.fenced = !body.fenced;
                                 Ok(())
                             })
@@ -747,7 +882,7 @@ fn form_view(form: &Form, cx: &Cx) -> Div {
                             ))
                             .child(Input::new(&form.status).aria_label("Expected status")),
                     )
-                    .child(assertion_table(form, cx))
+                    .child(assertion_table(form, scroll, cx))
                     .child("Expected body")
                     .child(
                         column().flex_1().child(
@@ -766,7 +901,7 @@ fn form_view(form: &Form, cx: &Cx) -> Div {
                 ),
             );
         }
-        i => panel = panel.child(pair_table(&form.pairs[i], None, Some(i), cx)),
+        i => panel = panel.child(pair_table(&form.pairs[i], None, Some(i), scroll, cx)),
     }
     panel
 }
@@ -954,7 +1089,11 @@ fn output(results: &Results, running: bool, cx: &Cx) -> Div {
         return panel
             .items_center()
             .justify_center()
-            .text_color(cx.theme().muted_foreground)
+            .text_color(if running {
+                cx.theme().info
+            } else {
+                cx.theme().muted_foreground
+            })
             .child(
                 Icon::new(if running {
                     IconName::Clock
@@ -969,16 +1108,36 @@ fn output(results: &Results, running: bool, cx: &Cx) -> Div {
                 "Send a request to see the response"
             });
     }
-    let report = &results.reports[results.selected];
+    let report = &results.reports[&results.selected];
     let passed = cx.theme().success;
     let failed = cx.theme().danger;
     let call = results.calls().nth(results.call);
-    let mut summary = line()
-        .flex_none()
-        .flex_wrap()
-        .gap_2()
-        .text_xs()
-        .child(caption("RESPONSE", cx));
+    let mut summary = line().flex_none().flex_wrap().gap_2().text_xs().child(
+        line()
+            .flex_none()
+            .gap_0()
+            .rounded_md()
+            .bg(cx.theme().sidebar)
+            .p_0p5()
+            .children(
+                [
+                    ("result-request", "Request", true),
+                    ("result-response", "Response", false),
+                ]
+                .map(|(id, label, request)| {
+                    button(id, label, cx, move |ui, w, cx| {
+                        let r = &mut ui.tabs[ui.active].results;
+                        r.show_request = request;
+                        r.refresh(w, cx);
+                        Ok(())
+                    })
+                    .compact()
+                    .disabled(request && call.is_none())
+                    .aria_selected(results.show_request == request)
+                    .selected(results.show_request == request)
+                }),
+            ),
+    );
     if let Some(status) = call.and_then(|c| c["response"]["status"].as_u64()) {
         let color = match status {
             200..=299 => passed,
@@ -1027,12 +1186,20 @@ fn output(results: &Results, running: bool, cx: &Cx) -> Div {
             files = files.child(
                 tool(name, icon, name, cx, move |ui, w, cx| {
                     let r = &mut ui.tabs[ui.active].results;
-                    let index = if forward {
-                        (r.selected + 1) % r.reports.len()
+                    let next = if forward {
+                        r.reports
+                            .range(r.selected + 1..)
+                            .next()
+                            .or_else(|| r.reports.first_key_value())
                     } else {
-                        (r.selected + r.reports.len() - 1) % r.reports.len()
+                        r.reports
+                            .range(..r.selected)
+                            .next_back()
+                            .or_else(|| r.reports.last_key_value())
                     };
-                    r.select_report(index, w, cx);
+                    if let Some((&index, _)) = next {
+                        r.select_report(index, w, cx);
+                    }
                     Ok(())
                 })
                 .disabled(results.reports.len() < 2),
@@ -1065,32 +1232,36 @@ fn output(results: &Results, running: bool, cx: &Cx) -> Div {
                     call["request"]["method"].as_str().unwrap_or_default(),
                     call["request"]["url"].as_str().unwrap_or_default()
                 )))
-                .when(call["response"]["body"]["truncated"] == true, |row| {
-                    row.child(badge("Truncated", cx.theme().danger))
-                }),
+                .when(
+                    !results.show_request && call["response"]["body"]["truncated"] == true,
+                    |row| row.child(badge("Truncated", cx.theme().danger)),
+                ),
         );
     }
-    panel = panel.child(
-        line()
-            .gap_0()
-            .flex_none()
-            .flex_wrap()
-            .border_b_1()
-            .pb_2()
-            .border_color(cx.theme().border)
-            .children(PANES.iter().enumerate().map(|(i, name)| {
-                button(("response", i), *name, cx, move |ui, w, cx| {
-                    let r = &mut ui.tabs[ui.active].results;
-                    r.pane = i;
-                    r.refresh(w, cx);
-                    Ok(())
-                })
-                .ghost()
-                .compact()
-                .aria_selected(results.pane == i)
-                .selected(results.pane == i)
-            })),
-    );
+    if !results.show_request {
+        panel = panel.child(
+            line()
+                .gap_0()
+                .flex_none()
+                .flex_wrap()
+                .border_b_1()
+                .pb_2()
+                .border_color(cx.theme().border)
+                .children(PANES.iter().enumerate().map(|(i, &(pane, name))| {
+                    button(("response", i), name, cx, move |ui, w, cx| {
+                        let r = &mut ui.tabs[ui.active].results;
+                        r.pane = pane;
+                        r.refresh(w, cx);
+                        Ok(())
+                    })
+                    .ghost()
+                    .compact()
+                    .disabled(call.is_none() && !matches!(pane, Pane::Tests | Pane::Console))
+                    .aria_selected(results.pane == pane)
+                    .selected(results.pane == pane)
+                })),
+        );
+    }
     if let Some(notice) = &results.notice {
         panel = panel.child(
             div()
@@ -1099,7 +1270,8 @@ fn output(results: &Results, running: bool, cx: &Cx) -> Div {
                 .child(notice.clone()),
         );
     }
-    if results.pane == 3 && !results.timeline.rows.is_empty() {
+    if !results.show_request && results.pane == Pane::Timeline && !results.timeline.rows.is_empty()
+    {
         panel = panel.child(waterfall(results, cx));
         if !results.timing_details {
             return panel;
@@ -1226,6 +1398,26 @@ fn output(results: &Results, running: bool, cx: &Cx) -> Div {
 }
 
 impl Workspace {
+    fn history_key(&mut self, redo: bool, w: &mut Window, cx: &mut Cx) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        if w.has_active_dialog(cx) {
+            return;
+        }
+        let focused = |field: &editor::Field| field.read(cx).focus_handle(cx).is_focused(w);
+        if tab.edit_key().is_none()
+            || focused(&self.search)
+            || focused(&self.option_search)
+            || self.prompt.as_ref().is_some_and(|p| focused(&p.input))
+            || matches!(&tab.document, Document::Environment { filter, .. } if focused(filter))
+        {
+            return;
+        }
+        cx.stop_propagation();
+        self.perform(w, cx, |ui, w, cx| ui.step(redo, w, cx));
+    }
+
     fn perform(
         &mut self,
         window: &mut Window,
@@ -1312,104 +1504,427 @@ impl Workspace {
         });
     }
 
-    fn tree_icon(row: &Row, i: usize, icon: Icon, cx: &Cx) -> Div {
-        let slot = line().w(px(60.)).flex_none().justify_center();
+    fn delete_dialog(&mut self, row: Row, w: &mut Window, cx: &mut Cx) -> Outcome {
+        self.prompt = None;
+        let closing = row.depth == 0;
+        let mut snapshot = None;
+        let (title, description) = match row.target {
+            Target::Folder if closing => (
+                "Close folder?",
+                format!(
+                    "Remove {} from Folders without deleting it from disk.",
+                    row.path
+                ),
+            ),
+            Target::Folder => (
+                "Delete folder?",
+                format!("Permanently delete {} and all its contents.", row.path),
+            ),
+            Target::File => (
+                "Delete file?",
+                format!("Permanently delete {} and its options.", row.path),
+            ),
+            Target::Entry(index) => {
+                let raw = collection::read_text(&row.path)?;
+                let entry = hurlfile::parse(&raw)
+                    .into_iter()
+                    .find(|e| e.index == index)
+                    .ok_or("Request not found")?;
+                let name = entry.name();
+                let label = if name.is_empty() { &entry.url } else { &name };
+                let changed = self.tabs.iter().any(|tab| tab.path == row.path
+                    && matches!(&tab.document, Document::Entry(form) if form.entry.index == index)
+                    && tab.original != raw);
+                if changed || row.method.as_ref() != Some(&entry.method) || &row.text != label {
+                    return Err(
+                        "File changed on disk. Refresh the folder before deleting the request."
+                            .into(),
+                    );
+                }
+                snapshot = Some(SharedString::from(raw));
+                let request = if name.is_empty() {
+                    format!("{} {}", entry.method, entry.url)
+                } else {
+                    format!("{name} ({} {})", entry.method, entry.url)
+                };
+                (
+                    "Delete request?",
+                    format!("#{index} {request}\nRemove this request from {}?", row.path),
+                )
+            }
+        };
+        let workspace = cx.entity();
+        let error = cx.new(|_| None::<String>);
+        w.open_alert_dialog(cx, move |dialog, _, cx| {
+            let workspace = workspace.clone();
+            let row = row.clone();
+            let snapshot = snapshot.clone();
+            let error = error.clone();
+            dialog
+                .centered()
+                .title(title)
+                .description(description.clone())
+                .when_some(error.read(cx).clone(), |dialog, message| {
+                    dialog.child(div().text_sm().text_color(cx.theme().danger).child(message))
+                })
+                .show_cancel(true)
+                .ok_text(if closing { "Close folder" } else { "Delete" })
+                .ok_variant(if closing {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Danger
+                })
+                .on_ok(move |_, w, cx| {
+                    let result = workspace.update(cx, |ui, cx| {
+                        ui.apply_operation(
+                            row.clone(),
+                            Operation::Delete,
+                            "",
+                            snapshot.as_deref(),
+                            w,
+                            cx,
+                        )
+                    });
+                    if let Err(message) = result {
+                        error.update(cx, |error, _| *error = Some(message));
+                        w.refresh();
+                        return false;
+                    }
+                    true
+                })
+        });
+        Ok(())
+    }
+
+    fn folder_run_menu(&self, cx: &Cx) -> Option<impl IntoElement + use<>> {
+        let (_, position) = self.folder_menu.as_ref()?;
+        Some(
+            line()
+                .id("folder-run-menu")
+                .absolute()
+                .left((position.x - px(34.)).max(px(4.)))
+                .top(position.y - px(50.))
+                .occlude()
+                .rounded_md()
+                .p_1()
+                .shadow_md()
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().background)
+                .on_mouse_down_out(cx.listener(|ui, _, _, cx| {
+                    ui.folder_menu = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+                .children(
+                    [
+                        (
+                            "run-sequential",
+                            "Run sequentially",
+                            IconName::ListOrdered,
+                            RunMode::Sequential,
+                        ),
+                        (
+                            "run-parallel",
+                            "Run in parallel",
+                            IconName::Split,
+                            RunMode::Parallel,
+                        ),
+                    ]
+                    .map(|(id, label, icon, mode)| {
+                        run_button(id, label, cx)
+                            .icon(icon)
+                            .small()
+                            .size(px(26.))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(move |ui, _, w, cx| {
+                                    ui.choose_folder_run(mode, w, cx);
+                                }),
+                            )
+                            .on_click(cx.listener(move |ui, _, w, cx| {
+                                ui.choose_folder_run(mode, w, cx);
+                            }))
+                    }),
+                ),
+        )
+    }
+
+    fn choose_folder_run(&mut self, mode: RunMode, w: &mut Window, cx: &mut Cx) {
+        cx.stop_propagation();
+        if let Some((row, _)) = self.folder_menu.take() {
+            self.perform(w, cx, |ui, w, cx| ui.run_from_tree(&row, mode, w, cx));
+        }
+    }
+
+    fn tree_title(row: &Row, i: usize, open: bool, cx: &Cx) -> Div {
+        let path = row.path.clone();
+        let target = row.clone();
+        let run = run_button(
+            ("runner", i),
+            match row.target {
+                Target::File => "Run file",
+                Target::Folder => "Run folder",
+                Target::Entry(_) => "Run request",
+            },
+            cx,
+        )
+        .when(row.target == Target::Folder, |button| {
+            let folder = row.clone();
+            let path = row.path.clone();
+            button
+                .tooltip("Run sequentially · Hold for run modes")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |ui, event: &gpui_kit::MouseDownEvent, w, cx| {
+                        cx.stop_propagation();
+                        let row = folder.clone();
+                        let position = event.position;
+                        let timer = cx
+                            .background_executor()
+                            .timer(std::time::Duration::from_millis(500));
+                        ui.folder_press = Some((
+                            row.path.clone(),
+                            cx.spawn_in(w, async move |this, cx| {
+                                timer.await;
+                                let _ = this.update_in(cx, |ui, w, cx| {
+                                    ui.folder_press = None;
+                                    let delta = w.mouse_position() - position;
+                                    if delta.x.abs() <= TREE_INDENT
+                                        && delta.y.abs() <= TREE_INDENT
+                                        && ui.rows.get(i).is_some_and(|r| {
+                                            r.path == row.path && r.target == Target::Folder
+                                        })
+                                    {
+                                        ui.folder_menu = Some((row, position));
+                                        cx.notify();
+                                    }
+                                });
+                            }),
+                        ));
+                    }),
+                )
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(move |ui, _, _, _| {
+                        if ui
+                            .folder_press
+                            .as_ref()
+                            .is_some_and(|(held, _)| *held == path)
+                        {
+                            ui.folder_press = None;
+                        }
+                    }),
+                )
+        })
+        .on_click(cx.listener(move |ui, event, w, cx| {
+            cx.stop_propagation();
+            if target.target == Target::Folder
+                && matches!(event, ClickEvent::Mouse(_))
+                && ui.folder_press.take().is_none()
+            {
+                return;
+            }
+            ui.perform(w, cx, |ui, w, cx| {
+                ui.run_from_tree(&target, RunMode::Sequential, w, cx)
+            });
+        }));
+        let icon = if let Some(method) = &row.method {
+            badge(method.clone(), method_color(method, cx))
+                .max_w(px(80.))
+                .truncate()
+                .id(("method-badge", i))
+                .test_support()
+        } else {
+            let symbol = if row.target == Target::File {
+                IconName::FileText
+            } else if open {
+                IconName::FolderOpen
+            } else {
+                IconName::Folder
+            };
+            div()
+                .id(("tree-icon", i))
+                .test_support()
+                .size(TREE_INDENT)
+                .child(
+                    Icon::new(symbol)
+                        .size(TREE_INDENT)
+                        .text_color(cx.theme().muted_foreground),
+                )
+        };
         let actions = line().flex_none().gap_0();
-        let actions = if row.target == Target::File {
-            let file = row.clone();
-            actions.child(
+        let operation = |op| Self::operation(row, op, Some(i), cx);
+        let actions = if let Target::Entry(index) = row.target {
+            let request = row.clone();
+            actions.child(operation(Operation::Import)).child(
                 tool(
-                    ("new-entry", i),
-                    IconName::Plus,
-                    "New request",
+                    ("clone-entry", i),
+                    IconName::Copy,
+                    "Duplicate request",
                     cx,
                     move |ui, w, cx| {
                         cx.stop_propagation();
                         ui.prompt = None;
-                        ui.edit_entry(&file, Entry::default(), w, cx)
+                        let raw = collection::read_text(&request.path)?;
+                        let entry = hurlfile::parse(&raw)
+                            .into_iter()
+                            .find(|e| e.index == index)
+                            .ok_or("Request not found")?;
+                        ui.edit_entry(&request, entry, w, cx)
                     },
                 )
                 .xsmall(),
             )
-        } else {
-            let folder = row.clone();
+        } else if row.target == Target::File {
+            let file = row.clone();
             actions
                 .child(
                     tool(
-                        ("runner", i),
-                        IconName::Play,
-                        "Run folder",
+                        ("new-entry", i),
+                        IconName::Plus,
+                        "New request",
                         cx,
                         move |ui, w, cx| {
                             cx.stop_propagation();
                             ui.prompt = None;
-                            ui.selected = Some(folder.clone());
-                            let title = format!("{} runner", folder.path);
-                            if !ui.activate(&title) {
-                                ui.push(
-                                    &folder,
-                                    title,
-                                    Document::Runner,
-                                    String::new(),
-                                    Dirty::default(),
-                                );
-                            } else if ui.tabs[ui.active].running.is_some() {
-                                return Ok(());
-                            }
-                            ui.run(w, cx)
+                            ui.edit_entry(&file, Entry::default(), w, cx)
                         },
                     )
                     .xsmall(),
                 )
-                .children(
-                    [
-                        ("new-file", IconName::FilePlus, "New file", true),
-                        ("new-folder", IconName::FolderPlus, "New folder", false),
-                    ]
-                    .map(|(id, icon, label, file)| {
-                        let parent = row.clone();
-                        tool((id, i), icon, label, cx, move |ui, w, cx| {
-                            cx.stop_propagation();
-                            ui.create_dialog(parent.clone(), file, w, cx);
-                            Ok(())
-                        })
-                        .xsmall()
-                    }),
-                )
+                .child(operation(Operation::Import))
+                .child(operation(Operation::Clone))
+        } else {
+            actions.children(
+                [
+                    ("new-file", IconName::FilePlus, "New file", true),
+                    ("new-folder", IconName::FolderPlus, "New folder", false),
+                ]
+                .map(|(id, icon, label, file)| {
+                    let parent = row.clone();
+                    tool((id, i), icon, label, cx, move |ui, w, cx| {
+                        cx.stop_propagation();
+                        ui.create_dialog(parent.clone(), file, w, cx);
+                        Ok(())
+                    })
+                    .xsmall()
+                }),
+            )
         };
-        slot.relative()
+        let title = |id: &'static str| {
+            let path = path.clone();
+            div()
+                .id((id, i))
+                .test_support()
+                .flex_1()
+                .truncate()
+                .tooltip(move |w, cx| Tooltip::new(path.clone()).build(w, cx))
+                .child(row.text.clone())
+        };
+        line()
+            .flex_1()
+            .when(row.method.is_some(), |d| d.gap_1p5())
             .child(
                 div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .group_hover("tree-row", |d| d.invisible())
-                    .child(icon),
+                    .relative()
+                    .flex_none()
+                    .child(icon.group_hover("tree-row", |d| d.invisible()))
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .invisible()
+                            .group_hover("tree-row", |d| d.visible())
+                            .child(run),
+                    ),
             )
-            .child(actions.invisible().group_hover("tree-row", |d| d.visible()))
+            .child(
+                line()
+                    .relative()
+                    .flex_1()
+                    .child(title("tree-name").group_hover("tree-row", |d| d.invisible()))
+                    .child(
+                        line()
+                            .absolute()
+                            .inset_0()
+                            .invisible()
+                            .group_hover("tree-row", |d| d.visible())
+                            .child(title("hover-name"))
+                            .child(
+                                actions
+                                    .when(row.method.is_none(), |actions| {
+                                        actions.child(operation(Operation::Rename))
+                                    })
+                                    .child(Self::path_actions(row, i, cx))
+                                    .child(operation(Operation::Delete)),
+                            ),
+                    ),
+            )
     }
 
-    fn operation(&self, op: Operation, cx: &Cx) -> Button {
-        let label =
-            if op == Operation::Delete && self.selected.as_ref().is_some_and(|r| r.depth == 0) {
-                "Close folder"
-            } else {
-                title(op)
-            };
+    fn path_actions(row: &Row, i: usize, cx: &Cx) -> Div {
+        let target = row.clone();
+        let path = row.path.clone();
+        line()
+            .flex_none()
+            .gap_0()
+            .child(
+                tool(
+                    ("options", i),
+                    IconName::Settings2,
+                    "Options",
+                    cx,
+                    move |ui, w, cx| {
+                        cx.stop_propagation();
+                        ui.options(&target, w, cx)?;
+                        ui.prompt = None;
+                        ui.selected = Some(target.clone());
+                        Ok(())
+                    },
+                )
+                .xsmall(),
+            )
+            .child(
+                tool(
+                    ("reveal", i),
+                    IconName::ExternalLink,
+                    "Reveal in file manager",
+                    cx,
+                    move |_, _, cx| {
+                        cx.stop_propagation();
+                        collection::reveal(&path)
+                    },
+                )
+                .xsmall(),
+            )
+    }
+
+    fn operation(row: &Row, op: Operation, index: Option<usize>, cx: &Cx) -> Button {
+        let closing = op == Operation::Delete && row.depth == 0;
+        let label = if closing { "Close folder" } else { title(op) };
         let icon = match op {
-            Operation::NewCollection => IconName::FolderPlus,
+            Operation::NewRoot => IconName::FolderPlus,
             Operation::NewEnv => IconName::Plus,
-            Operation::Rename | Operation::RenameEnv => IconName::TextCursorInput,
+            Operation::Rename => IconName::PenLine,
+            Operation::RenameEnv => IconName::TextCursorInput,
             Operation::Clone | Operation::CloneEnv => IconName::Copy,
             Operation::Move => IconName::FolderInput,
             Operation::Import => IconName::Import,
-            Operation::Delete if label == "Close folder" => IconName::X,
+            Operation::Delete if closing => IconName::X,
             Operation::Delete | Operation::DeleteEnv => IconName::Trash,
         };
-        let control = tool(label, icon, label, cx, move |ui, w, cx| {
-            let row = ui.selected.clone().ok_or("Select an item")?;
+        let id = match index {
+            Some(i) => ElementId::from((if closing { "close-folder" } else { label }, i)),
+            None => ElementId::from(label),
+        };
+        let row = row.clone();
+        let control = tool(id, icon, label, cx, move |ui, w, cx| {
+            cx.stop_propagation();
+            ui.opening = None;
+            if op == Operation::Delete {
+                return ui.delete_dialog(row.clone(), w, cx);
+            }
             let value = match op {
                 Operation::Rename => basename(&row.path),
                 Operation::RenameEnv => ui
@@ -1430,19 +1945,7 @@ impl Workspace {
                 w,
                 cx,
             );
-            let snapshot = if op == Operation::Delete
-                && let Target::Entry(index) = row.target
-            {
-                let tab=ui.tabs.iter().find(|tab| tab.path==row.path &&
-                    matches!(&tab.document,Document::Entry(form) if form.entry.index == index))
-                    .ok_or("Reopen the request before deleting it")?;
-                if collection::read_text(&row.path)? != tab.original {
-                    return Err(
-                        "File changed on disk. Reopen the request before deleting it.".into(),
-                    );
-                }
-                Some(tab.original.clone())
-            } else if matches!(
+            let snapshot = if matches!(
                 op,
                 Operation::RenameEnv | Operation::DeleteEnv | Operation::CloneEnv
             ) {
@@ -1450,7 +1953,7 @@ impl Workspace {
             } else {
                 None
             };
-            if !matches!(op, Operation::Delete | Operation::DeleteEnv) {
+            if op != Operation::DeleteEnv {
                 input.update(cx, |field, cx| {
                     field.focus(w, cx);
                     field.select_all(w, cx);
@@ -1458,22 +1961,25 @@ impl Workspace {
             }
             ui.prompt = Some(Prompt {
                 op,
-                row,
+                row: row.clone(),
                 input,
                 snapshot,
             });
             Ok(())
         });
-        if op == Operation::Import {
-            control.label(label)
+        if index.is_some() {
+            control.xsmall()
         } else {
             control
         }
     }
 
-    fn sidebar(&self, cx: &mut Cx) -> Div {
+    fn sidebar(&self, width: Pixels, cx: &mut Cx) -> Div {
         let filtering = !self.search.read(cx).value().trim().is_empty();
-        let mut panel = column()
+        // Keep space for the name and seven actions even in deeply nested folders.
+        let max_indent = width - px(244.);
+        let indent_step = TREE_INDENT.min(max_indent / 2.);
+        column()
             .size_full()
             .p_2()
             .border_r_1()
@@ -1482,7 +1988,7 @@ impl Workspace {
             .child(
                 line()
                     .pl_1()
-                    .child(caption("COLLECTIONS", cx))
+                    .child(caption("FOLDERS", cx))
                     .child(div().flex_1())
                     .child(tool(
                         "refresh",
@@ -1536,6 +2042,12 @@ impl Workspace {
                                 } else {
                                     row.text.clone()
                                 };
+                                let indent = if matches!(row.target, Target::Entry(_)) {
+                                    (indent_step * (row.depth - 1) as f32).min(max_indent)
+                                        + TREE_INDENT
+                                } else {
+                                    (indent_step * row.depth as f32).min(max_indent)
+                                };
                                 div()
                                     .id(("file", i))
                                     .test_support()
@@ -1544,38 +2056,29 @@ impl Workspace {
                                     .w_full()
                                     .h(px(30.))
                                     .px_1()
-                                    .pl(px(2. + 13. * row.depth as f32))
+                                    .pl(px(2.) + indent)
                                     .rounded_md()
                                     .cursor_pointer()
                                     .flex()
-                                    .gap_1p5()
+                                    .gap_0()
                                     .items_center()
                                     .when(row.depth == 0, |d| d.font_weight(FontWeight::SEMIBOLD))
                                     .when(active, |d| d.bg(cx.theme().ring.opacity(0.14)))
                                     .when(!active, |d| {
                                         d.hover(|d| d.bg(cx.theme().foreground.opacity(0.06)))
                                     })
-                                    .when_some(row.method.clone(), |d, method| {
-                                        let color = method_color(&method, cx);
-                                        d.child(badge(method, color).max_w(px(80.)).truncate())
-                                    })
+                                    .group("tree-row")
                                     .when(row.method.is_none(), |d| {
-                                        let symbol = if row.target == Target::File {
-                                            IconName::FileText
-                                        } else if open {
-                                            IconName::FolderOpen
-                                        } else {
-                                            IconName::Folder
-                                        };
                                         let chevron = if open {
                                             IconName::ChevronDown
                                         } else {
                                             IconName::ChevronRight
                                         };
-                                        let d = d.child(
+                                        d.child(
                                             Button::new(("expand", i))
                                                 .ghost()
                                                 .xsmall()
+                                                .w(TREE_INDENT)
                                                 .icon(chevron)
                                                 .disabled(filtering)
                                                 .accessibility_label(if open {
@@ -1589,13 +2092,9 @@ impl Workspace {
                                                         ui.toggle_node(&row, cx);
                                                     }
                                                 })),
-                                        );
-                                        let icon = Icon::new(symbol)
-                                            .small()
-                                            .text_color(cx.theme().muted_foreground);
-                                        d.group("tree-row").child(Self::tree_icon(row, i, icon, cx))
+                                        )
                                     })
-                                    .child(div().flex_1().truncate().child(row.text.clone()))
+                                    .child(Self::tree_title(row, i, open, cx))
                                     .when(
                                         row.depth > 0 && !matches!(row.target, Target::Entry(_)),
                                         |d| {
@@ -1629,82 +2128,7 @@ impl Workspace {
                 .track_scroll(&self.tree_scroll)
                 .flex_1()
                 .min_h_0(),
-            );
-        if let Some(row) = &self.selected {
-            let mut tools = line().flex_wrap().flex_none();
-            if row.target != Target::Folder {
-                tools = tools.child(self.operation(Operation::Import, cx));
-                if row.target == Target::File {
-                    tools = tools.child(self.operation(Operation::Clone, cx));
-                }
-                if let Target::Entry(index) = row.target {
-                    tools = tools.child(tool(
-                        "clone-entry",
-                        IconName::Copy,
-                        "Duplicate request",
-                        cx,
-                        move |ui, w, cx| {
-                            let row = ui.selected.clone().ok_or("Select a request")?;
-                            let raw = collection::read_text(&row.path)?;
-                            let entry = hurlui_core::hurlfile::parse(&raw)
-                                .into_iter()
-                                .find(|e| e.index == index)
-                                .ok_or("Request not found")?;
-                            ui.edit_entry(&row, entry, w, cx)
-                        },
-                    ));
-                }
-            }
-            if row.depth > 0 && !matches!(row.target, Target::Entry(_)) {
-                tools = tools.child(self.operation(Operation::Rename, cx));
-            }
-            panel = panel
-                .child(
-                    line()
-                        .pt_2()
-                        .border_t_1()
-                        .border_color(cx.theme().border)
-                        .child(
-                            div()
-                                .flex_1()
-                                .truncate()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(row.text.clone()),
-                        )
-                        .child(
-                            tool(
-                                "options",
-                                IconName::Settings2,
-                                "Options",
-                                cx,
-                                |ui, w, cx| {
-                                    ui.options(&ui.selected.clone().ok_or("Select a path")?, w, cx)
-                                },
-                            )
-                            .ghost(),
-                        )
-                        .child(
-                            tool(
-                                "reveal",
-                                IconName::ExternalLink,
-                                "Reveal in file manager",
-                                cx,
-                                |ui, _, _| {
-                                    collection::reveal(
-                                        &ui.selected.as_ref().ok_or("Select a path")?.path,
-                                    )
-                                },
-                            )
-                            .ghost(),
-                        )
-                        .child(self.operation(Operation::Delete, cx)),
-                )
-                .when(row.target != Target::Folder || row.depth > 0, |d| {
-                    d.child(tools)
-                });
-        }
-        panel
+            )
     }
 
     fn environments(&self, row: &Row, cx: &Cx) -> Div {
@@ -1759,11 +2183,11 @@ impl Workspace {
                         ui.environment(&row, &name, w, cx)
                     },
                 ))
-                .child(self.operation(Operation::RenameEnv, cx))
-                .child(self.operation(Operation::CloneEnv, cx))
-                .child(self.operation(Operation::DeleteEnv, cx));
+                .child(Self::operation(row, Operation::RenameEnv, None, cx))
+                .child(Self::operation(row, Operation::CloneEnv, None, cx))
+                .child(Self::operation(row, Operation::DeleteEnv, None, cx));
         }
-        panel.child(self.operation(Operation::NewEnv, cx))
+        panel.child(Self::operation(row, Operation::NewEnv, None, cx))
     }
 
     fn folder_results(&self, cx: &mut Cx) -> Div {
@@ -1824,12 +2248,12 @@ impl Workspace {
                         range
                             .map(|i| {
                                 let path = &results.files[i];
-                                let report = results.reports.get(i);
+                                let report = results.reports.get(&i);
                                 let muted = cx.theme().muted_foreground;
                                 let (status, color) = if let Some(report) = report {
                                     (results::outcome(report), outcome_color(report, cx))
                                 } else if let Some(run) = &tab.running
-                                    && i == results.reports.len()
+                                    && run.active.contains_key(&i)
                                 {
                                     (
                                         if run.stopping { "Stopping" } else { "Running" },
@@ -1887,7 +2311,7 @@ impl Workspace {
         column()
             .flex_1()
             .p_3()
-            .child(caption("SEARCH COLLECTIONS", cx))
+            .child(caption("SEARCH FOLDERS", cx))
             .child(
                 line()
                     .flex_none()
@@ -1978,7 +2402,7 @@ impl Workspace {
                     if self.settings.collections.is_empty() {
                         "Open a folder to edit and run Hurl requests."
                     } else {
-                        "Select a request or search your collections."
+                        "Select a request or search your folders."
                     },
                 ))
                 .child(
@@ -2016,12 +2440,7 @@ impl Workspace {
             .border_b_1()
             .border_color(cx.theme().border);
         if let Document::Entry(form) = &tab.document {
-            tools = tools.child(method_field(&form.method, cx)).child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Input::new(&form.url).id("url").aria_label("URL")),
-            );
+            tools = request_fields(tools, form, cx);
         } else {
             tools = tools.child(
                 div()
@@ -2032,6 +2451,19 @@ impl Workspace {
         }
         if let Document::File(editor) = &tab.document {
             let input = editor.clone();
+            tools = tools.child(
+                button("assist", "Assist", cx, |ui, _, _| {
+                    let tab = &mut ui.tabs[ui.active];
+                    if let Some(error) = tab.assist.as_ref().and_then(|a| a.error.as_ref()) {
+                        return Err(error.clone());
+                    }
+                    tab.assist_enabled = !tab.assist_enabled;
+                    tab.assist = None;
+                    Ok(())
+                })
+                .selected(tab.assist_enabled)
+                .tooltip("Open the request form on line click"),
+            );
             tools = tools.child(tool(
                 "complete",
                 IconName::Braces,
@@ -2062,11 +2494,16 @@ impl Workspace {
                 }));
             }
         }
-        if !matches!(tab.document, Document::Runner) {
-            tools = tools.child(
-                tool("save", IconName::Save, "Save", cx, |ui, _, cx| ui.save(cx))
-                    .disabled(!tab.dirty.get()),
-            );
+        if tab.edit_key().is_some() {
+            for (id, icon, label, redo) in [
+                ("undo", IconName::Undo2, "Undo", false),
+                ("redo", IconName::Redo2, "Redo", true),
+            ] {
+                tools = tools.child(
+                    tool(id, icon, label, cx, move |ui, w, cx| ui.step(redo, w, cx))
+                        .disabled(!self.can_step(tab, redo)),
+                );
+            }
         }
         if matches!(tab.document, Document::Entry(_)) {
             tools = tools.child(
@@ -2109,7 +2546,8 @@ impl Workspace {
                 .with_size(gpui_kit::component::Size::Medium)
                 .loading(running)
                 .primary()
-                .disabled(running || self.quitting),
+                .when(running, |b| b.info())
+                .disabled(self.quitting),
             );
             if let Some(run) = &tab.running {
                 tools = tools.child(
@@ -2127,6 +2565,39 @@ impl Workspace {
         let mut view = column().flex_1().gap_0().child(tools);
         if let Some(warning) = &tab.warning {
             view = view.child(div().text_color(cx.theme().danger).child(warning.clone()));
+        }
+        if let Some(error) = &tab.save_error
+            && !tab.assist.as_ref().is_some_and(|a| a.error.is_some())
+        {
+            view = view.child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_xs()
+                    .text_color(cx.theme().danger)
+                    .child(format!("Not saved: {error}")),
+            );
+        }
+        if let Some(error) = tab.assist.as_ref().and_then(|a| a.error.clone()) {
+            view = view.child(
+                line()
+                    .px_3()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(cx.theme().danger)
+                    .child(div().flex_1().child(format!("Form not applied: {error}")))
+                    .child(button("discard-edit", "Discard edit", cx, |ui, _, cx| {
+                        let tab = &mut ui.tabs[ui.active];
+                        tab.dirty
+                            .set(tab.document.source(&tab.original, cx)? != tab.original);
+                        if !tab.dirty.get() {
+                            tab.staged.clear();
+                        }
+                        tab.save_error = None;
+                        tab.assist = None;
+                        Ok(())
+                    })),
+            );
         }
         if let Some(message) = &tab.syntax_message {
             view = view.child(
@@ -2147,14 +2618,40 @@ impl Workspace {
                     ),
             );
         }
-        let vertical = self.settings.prefs.layout == "vertical";
+        let vertical = self.settings.prefs.layout == "vertical" && tab.assist.is_none();
         let mut body = column().flex_1().p_3();
         match &tab.document {
             Document::Search => return self.source_view(cx),
             Document::File(state) => {
-                body = body.child(Editor::new(state).aria_label("Hurl file").h(relative(1.)));
+                let invalid = tab.assist.as_ref().is_some_and(|a| a.error.is_some());
+                let lines = tab.request_lines.get_or_init(|| {
+                    hurlfile::parse_located(&state.read(cx).value())
+                        .1
+                        .into_iter()
+                        .filter(|span| span.part == hurlfile::Part::Request)
+                        .map(|span| span.lines.start)
+                        .collect()
+                });
+                body = body.child(
+                    div()
+                        .size_full()
+                        .relative()
+                        .id("raw-editor")
+                        .test_support()
+                        .on_mouse_up(
+                            gpui_kit::MouseButton::Left,
+                            cx.listener(Workspace::assist_click),
+                        )
+                        .child(
+                            Editor::new(state)
+                                .readonly(invalid)
+                                .aria_label("Hurl file")
+                                .h(relative(1.)),
+                        )
+                        .child(gutter_runs(state, lines.clone(), cx)),
+                );
             }
-            Document::Entry(form) => body = form_view(form, cx),
+            Document::Entry(form) => body = form_view(form, None, cx),
             Document::Runner => body = self.folder_results(cx),
             Document::Environment { rows, filter, .. } => {
                 body = body
@@ -2173,7 +2670,7 @@ impl Workspace {
                                 cx.theme().info,
                             )),
                     )
-                    .child(pair_table(rows, Some(filter), None, cx));
+                    .child(pair_table(rows, Some(filter), None, None, cx));
             }
             Document::Options(_) | Document::Preferences { .. } => {
                 body = body.gap_3().when(!vertical, |d| d.flex_row());
@@ -2183,6 +2680,7 @@ impl Workspace {
                         path,
                         args,
                         options,
+                        verbosity,
                     } => {
                         config = config
                             .child("Hurl binary")
@@ -2192,11 +2690,16 @@ impl Workspace {
                             .child(line().flex_wrap().child("Verbosity").children(
                                 ["none", "verbose", "very-verbose"].into_iter().map(|v| {
                                     button(v, v, cx, move |ui, _, _| {
-                                        ui.settings.prefs.verbosity = v.into();
-                                        ui.persist();
+                                        let tab = &mut ui.tabs[ui.active];
+                                        if let Document::Preferences { verbosity, .. } =
+                                            &mut tab.document
+                                        {
+                                            *verbosity = v.into();
+                                            tab.dirty.set(true);
+                                        }
                                         Ok(())
                                     })
-                                    .selected(self.settings.prefs.verbosity == v)
+                                    .selected(verbosity == v)
                                 }),
                             ));
                         options
@@ -2273,11 +2776,53 @@ impl Workspace {
             let response = column()
                 .size_full()
                 .id("response-panel")
+                .test_support()
                 .overflow_y_scroll()
                 .when(vertical, |panel| panel.border_t_1())
                 .when(!vertical, |panel| panel.border_l_1())
                 .border_color(cx.theme().border)
                 .child(output(&tab.results, running, cx).min_h(px(225.)));
+            if let (Document::File(code), Some(assist)) = (&tab.document, &tab.assist) {
+                let form = &assist.form;
+                let panel = column()
+                    .size_full()
+                    .id("assist-panel")
+                    .test_support()
+                    .track_scroll(&assist.panel)
+                    .overflow_x_scroll()
+                    .overflow_y_scroll()
+                    .child(
+                        form_view(form, Some(&assist.scroll), cx)
+                            .min_w(px(378.))
+                            .min_h(px(if form.section == 8 { 480. } else { 310. })),
+                    );
+                let right = v_resizable("assist-split")
+                    .child(
+                        resizable_panel()
+                            .size_range(px(135.)..Pixels::MAX)
+                            .child(panel),
+                    )
+                    .child(
+                        resizable_panel()
+                            .size_range(px(100.)..Pixels::MAX)
+                            .child(response),
+                    );
+                return view.child(
+                    column()
+                        .relative()
+                        .flex_1()
+                        .child(
+                            split
+                                .child(
+                                    resizable_panel()
+                                        .size_range(min..Pixels::MAX)
+                                        .child(request),
+                                )
+                                .child(resizable_panel().size_range(min..Pixels::MAX).child(right)),
+                        )
+                        .child(assist.outline(code, cx.theme().ring)),
+                );
+            }
             return view.child(
                 column().flex_1().child(
                     split
@@ -2303,7 +2848,7 @@ impl Workspace {
         let mut commands: Vec<(&str, IconName, Box<dyn Action>)> = vec![
             ("Find request", IconName::Search, Box::new(FindRequest)),
             (
-                "Search collections",
+                "Search folders",
                 IconName::FolderSearch,
                 Box::new(FindSource),
             ),
@@ -2318,8 +2863,11 @@ impl Workspace {
             ("Preferences", IconName::Settings, Box::new(Preferences)),
         ];
         if let Some(tab) = self.tabs.get(self.active) {
-            if tab.dirty.get() {
-                commands.push(("Save", IconName::Save, Box::new(Save)));
+            if self.can_step(tab, false) {
+                commands.push(("Undo", IconName::Undo2, Box::new(Undo)));
+            }
+            if self.can_step(tab, true) {
+                commands.push(("Redo", IconName::Redo2, Box::new(Redo)));
             }
             if tab.running.is_some() {
                 commands.push(("Stop run", IconName::Square, Box::new(StopRun)));
@@ -2434,22 +2982,16 @@ impl Render for Workspace {
                 .when(!compact, |b| b.label("Open folder")),
             )
             .child(
-                tool(
-                    "new-collection",
-                    IconName::Plus,
-                    "New collection",
-                    cx,
-                    |ui, w, cx| {
-                        ui.pick_folder(true, w, cx);
-                        Ok(())
-                    },
-                )
-                .when(!compact, |b| b.label("New collection")),
+                tool("new-root", IconName::Plus, "New folder", cx, |ui, w, cx| {
+                    ui.pick_folder(true, w, cx);
+                    Ok(())
+                })
+                .when(!compact, |b| b.label("New folder")),
             )
             .child(tool(
                 "find-source",
                 IconName::FolderSearch,
-                "Search collections",
+                "Search folders",
                 cx,
                 |ui, w, cx| {
                     ui.find_source(w, cx);
@@ -2509,13 +3051,9 @@ impl Render for Workspace {
             ));
         let mut body = column().size_full().gap_0();
         if let Some(prompt) = &self.prompt {
-            let deleting = matches!(prompt.op, Operation::Delete | Operation::DeleteEnv);
+            let deleting = prompt.op == Operation::DeleteEnv;
             let moving = prompt.op == Operation::Move;
-            let label = if prompt.op == Operation::Delete && prompt.row.depth == 0 {
-                "Close folder"
-            } else {
-                title(prompt.op)
-            };
+            let label = title(prompt.op);
             let target = if matches!(
                 prompt.op,
                 Operation::RenameEnv | Operation::DeleteEnv | Operation::CloneEnv
@@ -2563,6 +3101,10 @@ impl Render for Workspace {
                                 "Confirm"
                             } else if moving {
                                 "Move"
+                            } else if prompt.op == Operation::Rename {
+                                "Rename"
+                            } else if prompt.op == Operation::NewRoot {
+                                "Create"
                             } else {
                                 "Apply"
                             },
@@ -2588,7 +3130,8 @@ impl Render for Workspace {
                     .border_color(cx.theme().border)
                     .child(
                         line()
-                            .gap_0()
+                            .gap_1()
+                            .px_1()
                             .h_full()
                             .flex_1()
                             .id("tabs")
@@ -2613,21 +3156,33 @@ impl Render for Workspace {
                                 })
                                 .ghost()
                                 .aria_selected(active)
-                                .when(tab.running.is_some(), |b| b.icon(IconName::Clock))
+                                .when(tab.running.is_some(), |b| {
+                                    b.icon(Icon::new(IconName::Clock).text_color(cx.theme().info))
+                                })
                                 .tooltip(tab.title.clone())
                                 .accessibility_label(label.clone())
-                                .when(tab.dirty.get(), |b| {
-                                    b.child(div().size(px(7.)).rounded_full().bg(cx.theme().ring))
+                                .when(tab.save_error.is_some(), |b| {
+                                    b.child(div().size(px(7.)).rounded_full().bg(cx.theme().danger))
                                 })
                                 .child(div().max_w(px(180.)).truncate().child(label));
                                 line()
+                                    .id(("tab-strip", i))
+                                    .on_aux_click(cx.listener(
+                                        move |ui, event: &ClickEvent, w, cx| {
+                                            if event.is_middle_click() {
+                                                cx.stop_propagation();
+                                                ui.close(i, w, cx);
+                                            }
+                                        },
+                                    ))
                                     .flex_none()
-                                    .h_full()
+                                    .h(px(31.))
+                                    .rounded_md()
                                     .px_1()
                                     .gap_0()
-                                    .border_t_2()
+                                    .border_1()
                                     .border_color(if active {
-                                        cx.theme().ring
+                                        cx.theme().ring.opacity(0.65)
                                     } else {
                                         cx.theme().transparent
                                     })
@@ -2641,8 +3196,8 @@ impl Render for Workspace {
                                                 IconName::X,
                                                 "Close tab",
                                                 cx,
-                                                |ui, w, cx| {
-                                                    ui.close(w, cx);
+                                                move |ui, w, cx| {
+                                                    ui.close(i, w, cx);
                                                     Ok(())
                                                 },
                                             )
@@ -2654,17 +3209,18 @@ impl Render for Workspace {
             );
         }
         body = body.child(self.content(cx));
-        let max_width = (window.viewport_size().width - px(470.)).clamp(px(210.), px(480.));
-        let width = px(self.settings.sidebar_width.unwrap_or(280.)).clamp(px(210.), max_width);
+        let min_width = px(260.);
+        let max_width = (window.viewport_size().width - px(470.)).clamp(min_width, px(480.));
+        let width = px(self.settings.sidebar_width.unwrap_or(344.)).clamp(min_width, max_width);
         let main = column().flex_1().child(
             h_resizable("workspace")
                 .child(
                     resizable_panel()
                         .size(width)
                         .fixed()
-                        .size_range(px(210.)..max_width)
+                        .size_range(min_width..max_width)
                         .visible(self.sidebar)
-                        .child(self.sidebar(cx)),
+                        .child(self.sidebar(width, cx)),
                 )
                 .child(resizable_panel().child(body))
                 .on_resize(
@@ -2687,6 +3243,18 @@ impl Render for Workspace {
             .text_color(cx.theme().foreground)
             .text_sm()
             .track_focus(&self.focus)
+            .capture_key_down(cx.listener(|ui, event: &gpui_kit::KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape"
+                    && (ui.folder_menu.is_some() || ui.folder_press.is_some())
+                {
+                    ui.folder_menu = None;
+                    ui.folder_press = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .capture_action(cx.listener(|ui, _: &Undo, w, cx| ui.history_key(false, w, cx)))
+            .capture_action(cx.listener(|ui, _: &Redo, w, cx| ui.history_key(true, w, cx)))
             .on_action(cx.listener(|ui, _: &Open, w, cx| ui.open(w, cx)))
             .on_action(cx.listener(|ui, _: &ShowCommands, w, cx| ui.commands(w, cx)))
             .on_action(
@@ -2701,10 +3269,10 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|ui, _: &Preferences, w, cx| ui.perform(w, cx, Self::preferences)),
             )
-            .on_action(
-                cx.listener(|ui, _: &Save, w, cx| ui.perform(w, cx, |ui, _, cx| ui.save(cx))),
-            )
-            .on_action(cx.listener(|ui, _: &CloseTab, w, cx| ui.close(w, cx)))
+            .on_action(cx.listener(|ui, _: &Save, w, cx| {
+                ui.perform(w, cx, |ui, w, cx| ui.save_tab(ui.active, w, cx));
+            }))
+            .on_action(cx.listener(|ui, _: &CloseTab, w, cx| ui.close(ui.active, w, cx)))
             .on_action(cx.listener(|ui, _: &SendRequest, w, cx| ui.perform(w, cx, Self::run)))
             .on_action(cx.listener(|ui, _: &ToggleLayout, _, cx| {
                 ui.layout();
@@ -2752,9 +3320,18 @@ impl Render for Workspace {
                             .id("status")
                             .overflow_y_scroll()
                             .child(self.error.clone().unwrap_or_else(|| {
-                                self.tabs
-                                    .get(self.active)
-                                    .map_or_else(|| "Ready".into(), |tab| tab.message.clone())
+                                self.tabs.get(self.active).map_or_else(
+                                    || "Ready".into(),
+                                    |tab| {
+                                        if tab.save_error.is_some() {
+                                            "Not saved".into()
+                                        } else if tab.dirty.get() {
+                                            "Saving...".into()
+                                        } else {
+                                            tab.message.clone()
+                                        }
+                                    },
+                                )
                             })),
                     )
                     .when_some(self.tabs.get(self.active), |line, tab| {
@@ -2766,5 +3343,6 @@ impl Render for Workspace {
                         )
                     }),
             )
+            .children(self.folder_run_menu(cx))
     }
 }

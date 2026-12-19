@@ -34,7 +34,9 @@ sous Windows (ZIP et installateur). Le paquet Debian recommande `hurl` sans
 l'imposer, notamment pour les installations manuelles de la CLI.
 
 - **Linux** : session Wayland ou X11, polices système, pilote Vulkan ou OpenGL
-  compatible et portail de bureau pour les sélecteurs de fichiers. Pour diagnostiquer
+  compatible et portail de bureau pour les sélecteurs de fichiers. Sous X11,
+  un thème de curseurs est nécessaire pour afficher la double flèche de
+  redimensionnement (`adwaita-icon-theme-full` sur Ubuntu 22.04). Pour diagnostiquer
   le choix du pilote, lancer avec `RUST_LOG=gpui_renderer_wgpu=info`. Sous Xvfb,
   si le rendu Vulkan logiciel reste noir, un essai avec Mesa OpenGL est possible :
   `env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET LIBGL_ALWAYS_SOFTWARE=1 VK_ICD_FILENAMES=/dev/null xvfb-run -a packages/hurlui/target/release/hurlui`.
@@ -68,54 +70,96 @@ Windows. Ce contrôle ne teste pas le pilote graphique.
 
 ## Utilisation
 
-1. **Open folder** ouvre un ou plusieurs dossiers. **New collection** crée
+1. **Open folder** ouvre un ou plusieurs dossiers. **New folder** dans la barre du haut crée
    un dossier dans le répertoire parent choisi. Le filtre porte sur les chemins,
    les noms, les méthodes et les URL. `Ctrl+P` place le curseur dans le filtre ;
    `Entrée` ouvre la première requête trouvée, ou le premier fichier si aucune
    entrée ne correspond. **Refresh** relit l'arborescence.
-2. Survoler un dossier ou la racine d'une collection pour afficher **New file**
-   et **New folder** devant son nom. Saisir le nom dans la boîte de dialogue,
+2. Dans **Folders**, survoler une ligne pour remplacer l'icône du dossier, du
+   fichier ou le badge HTTP de la requête par **Run**. Les autres actions apparaissent à droite sans décaler
+   le début du nom. Survoler un nom pour lire le chemin complet.
+   **New file** et **New folder** créent un élément dans le dossier de la ligne.
+   **Rename**, **Options** et **Reveal in file manager** sont disponibles pour
+   les dossiers et les fichiers. Sur une racine, **Close folder** retire le
+   dossier de la liste après confirmation, sans l'effacer du disque.
+   **Delete** ouvre une boîte de dialogue qui précise la cible : requête,
+   fichier et ses options, ou sous-dossier et tout son contenu. **Cancel**
+   ou `Échap` annule la suppression.
+   Pour créer un fichier ou un dossier, saisir le nom dans la boîte de dialogue,
    puis valider avec **Create** ou `Entrée`. `Échap` annule la création.
    Pour un fichier, choisir aussi la méthode HTTP (`GET` par défaut). L'extension
    `.hurl` est ajoutée si nécessaire. Le fichier est créé vide et le formulaire
-   de la première requête s'ouvre directement : saisir l'URL puis enregistrer.
+   de la première requête s'ouvre directement : saisir l'URL suffit.
    L'arborescence efface le filtre, déplie le dossier et défile jusqu'au nouveau
-   fichier surligné. Pour ajouter une requête à un fichier existant, le survoler
-   et cliquer sur **New request** (`+`) devant son nom.
+   fichier surligné. Pour ajouter une requête à un fichier existant, cliquer sur
+   **New request** (`+`) à droite de son nom.
 
-   Cliquer sur un fichier pour ouvrir le texte et déplier ou replier ses entrées.
-   Le chevron déplie le fichier sans ouvrir d'onglet. Pendant une recherche, les
+   Cliquer sur un nom sélectionne le dossier ou ouvre le fichier dans l'éditeur,
+   sans modifier l'arborescence. Seul le chevron déplie ou replie un dossier
+   ou un fichier, sans ouvrir d'onglet. Pendant une recherche, les
    résultats sont dépliés sans modifier l'état enregistré de l'arborescence.
    Cliquer sur une entrée pour ouvrir son formulaire. Le champ de méthode
-   propose une liste et accepte aussi la saisie libre. Les autres actions de la sélection
-   (duplication, import cURL, renommage, suppression, options) sont
-   sous l'arborescence. **Close folder** retire le dossier de la liste sans
-   l'effacer du disque.
-3. **Save** écrit l'onglet actif. **Send** enregistre puis exécute une entrée
+   propose une liste et accepte aussi la saisie libre. Les actions **Import cURL**,
+   **Duplicate request**, **Options**, **Reveal in file manager** et **Delete**
+   sont accessibles au survol, sans ouvrir la requête au préalable.
+3. **Send** enregistre les modifications puis exécute une entrée
    (`--from-entry N --to-entry N`). Avec **Chain**, les entrées précédentes
-   sont aussi exécutées, pour réutiliser leurs captures. **Run** exécute le
-   fichier. Pour lancer un dossier, le survoler et cliquer sur **Run folder**
-   devant son nom. Tous les fichiers `.hurl` enregistrés dans ce dossier et
-   ses sous-dossiers sont exécutés à la suite, même si le dossier est replié,
-   si un filtre est actif ou si un fichier échoue.
-   Plusieurs onglets peuvent s'exécuter en parallèle, avec une seule exécution
-   par onglet. L'horloge repère les onglets en cours. **Stop**, à côté de
-   **Run** ou **Send**, annule uniquement
-   l'onglet actif et sa file d'attente. Pour modifier le fichier sur disque,
+   sont aussi exécutées, pour réutiliser leurs captures. **Run request** dans
+   l'arborescence ouvre ou réactive la requête et lance **Send**. **Run** exécute le
+   fichier. Dans l'arborescence, **Run file** ouvre ou réactive l'onglet du
+   fichier et exécute toutes ses requêtes, sans déplier ni replier la ligne.
+   Un clic court sur **Run folder** lance à la suite tous les fichiers `.hurl`
+   du dossier et de ses sous-dossiers, même si le dossier est replié, si un
+   filtre est actif ou si un fichier échoue. Maintenir le bouton pendant
+   500 ms affiche deux icônes au-dessus : **Run sequentially** (liste
+   numérotée) et **Run in parallel** (flèches divergentes). Glisser vers
+   une icône puis relâcher, ou relâcher et cliquer sur le mode voulu.
+   `Échap` ou un clic extérieur ferme le menu sans lancer d'exécution.
+   Le mode parallèle utilise `--jobs` du dossier, hérité des dossiers parents
+   et des préférences, sinon le nombre de processeurs disponibles. Les requêtes
+   d'un même fichier restent ordonnées. Les résultats conservent l'ordre
+   des fichiers, même si leurs réponses arrivent dans le désordre.
+   Plusieurs onglets peuvent s'exécuter en parallèle. Le bouton animé et
+   l'horloge bleus indiquent une exécution en
+   cours. Les résultats sont verts en cas de réussite et rouges en cas d'échec.
+   **Stop**, à côté de
+   **Run** ou **Send**, annule tous les fichiers en cours et en attente
+   de l'onglet actif uniquement. Pour modifier le fichier sur disque,
    attendre la fin des exécutions qui le lisent. Quitter avec confirmation
    arrête toutes les exécutions.
-4. **Response** affiche les images, un arbre JSON dépliable (**Tree**) ou
+4. Le panneau de résultat distingue **Request** et **Response**. **Request**
+   affiche la méthode, l'URL résolue, les en-têtes réellement envoyés, les
+   paramètres et les cookies de l'échange sélectionné. La commande cURL du
+   rapport Hurl donne les données d'envoi de l'entrée initiale, pas une
+   retranscription du corps de chaque redirection.
+5. Dès qu'une réponse HTTP arrive, **Response → Pretty body** s'ouvre, même
+   si un test échoue. Sans réponse ou après annulation, **Tests** présente
+   le diagnostic. Les sous-onglets de **Response**, dans l'ordre, sont :
+   **Raw** (version HTTP, statut, en-têtes dont chaque `Set-Cookie`, ligne
+   vide puis corps), **Pretty body**, **Raw body** (texte seul sans mise en
+   forme), **Headers** (en-têtes reçus uniquement), **Tests**, **Timeline**
+   et **Console**.
+
+   **Pretty body** affiche les images, un arbre JSON dépliable (**Tree**) ou
    le JSON indenté (**Formatted**). L'aperçu HTML natif rend notamment les
    titres, paragraphes, listes et tableaux, sans exécuter de JavaScript,
    ouvrir les liens ni charger les images intégrées au document. Il ne
    reproduit pas la mise en page CSS d'un navigateur. Les documents HTML de
    plus de 2 Mio ou de plus de 64 niveaux restent en mode texte, tout comme
-   les corps tronqués. **Raw** conserve le texte reçu. Le statut HTTP
+   les corps tronqués. Les vues brutes utilisent le corps chargé par Hurl UI
+   (décompressé si possible) et signalent les corps binaires ou omis. Le statut HTTP
    et la taille du corps concernent l'échange sélectionné ; **Passed** ou
    **Failed** et la durée concernent l'exécution du fichier. **Call** change
    d'échange HTTP ; **Previous** et **Next** changent de fichier. Dans une réponse
    JSON ou XML, un clic droit permet de copier le JSONPath ou XPath, seul ou sous
    forme de requête Hurl.
+
+Les vues utilisent le rapport masqué de Hurl. Ses fichiers de corps ne sont
+pas masqués par la CLI : Hurl UI remplace les secrets connus par `***` avant
+l'affichage. Quand seul Hurl connaît les valeurs à masquer (capture `redact`,
+`--secrets-file` ou secret du fichier de configuration Hurl), les corps de
+l'exécution sont masqués en entier. Pour les captures `redact`, Hurl UI
+n'ajoute pas la verbosité des préférences, incompatible avec ces captures.
 
 **Timeline** place tous les appels du fichier sur une échelle commune en conservant
 les intervalles entre appels. Chaque groupe indique le décalage de départ, le total
@@ -123,28 +167,58 @@ et une ligne par phase : DNS, TCP, TLS, préparation, attente du premier octet e
 transfert. Les durées inférieures à une milliseconde sont affichées en microsecondes.
 Une phase sans mesure est notée **N/A**, sans barre inventée. Cliquer sur un groupe
 puis sur **Details** pour consulter la commande cURL et les mesures brutes de Hurl,
-ou ouvrir **Response** ou **Headers** pour cet échange.
+ou ouvrir **Request**, **Pretty body** ou **Headers** pour cet échange.
 
 Faire glisser les séparateurs pour redimensionner la barre latérale et les
 panneaux de requête et de réponse. La largeur de la barre latérale est mémorisée.
-Un point rose signale un onglet modifié. Survoler les icônes pour lire leur rôle.
+Survoler les icônes pour lire leur rôle.
+
+### Enregistrement automatique et annulation
+
+Hurl UI enregistre les modifications après **300 ms sans frappe** dans le texte
+brut, les formulaires, les options, les environnements et les préférences.
+Changer d'onglet, lancer une exécution, fermer un onglet ou quitter l'application
+déclenche l'enregistrement sans attendre. Pendant l'exécution d'un fichier,
+ses modifications sont différées jusqu'à la fin de l'exécution.
+
+Les flèches **Undo** et **Redo** annulent et rétablissent la saisie frappe
+par frappe, y compris les retours à la ligne, sans attendre l'enregistrement.
+Un collage reste une seule opération. Le texte brut, **Assist** et les onglets de requête
+d'un même fichier partagent un historique. Les autres fichiers, les options,
+chaque environnement et les préférences ont des historiques distincts.
+Fermer puis rouvrir un onglet conserve cet historique. Il reste en mémoire
+et disparaît à la fermeture de l'application.
+
+Un point rouge indique qu'une modification n'a pas pu être enregistrée.
+Si un formulaire est incomplet, la dernière version valide reste sur disque.
+Corriger la saisie ou l'annuler. Le texte brut, lui, est enregistré même
+si sa syntaxe est incorrecte. Si le fichier a changé sur disque, copier
+les modifications locales avant de fermer et rouvrir l'onglet.
 
 ### Onglets et déplacements
+
+Un clic du milieu ferme l'onglet visé, même inactif. Comme la croix et
+`Ctrl+W`, il demande confirmation uniquement si l'enregistrement échoue et
+refuse de fermer un onglet dont l'exécution n'est pas terminée.
 
 Au démarrage, Hurl UI rouvre les fichiers et les formulaires enregistrés dans
 leur ordre précédent et réactive l'onglet sélectionné s'il existe encore.
 Une requête est repérée par son numéro dans le fichier actuel : si les entrées
 ont été réordonnées entre deux sessions, vérifier la requête avant l'envoi.
 Les fichiers manquants et entrées disparues n'empêchent pas les autres onglets
-de s'ouvrir. Aucun envoi n'est déclenché. Les brouillons, les nouveaux formulaires
-non enregistrés, les outils et les réponses ne sont pas restaurés.
+de s'ouvrir. Aucun envoi n'est déclenché. Les saisies non appliquées,
+les outils et les réponses ne sont pas restaurés.
 
-Dans **Collections**, faire glisser un fichier ou un sous-dossier sur un
-dossier de la **même collection**, y compris sa racine. Vérifier la destination
+**Rename** modifie le nom sur disque, y compris celui d'un dossier racine.
+Les onglets ouverts, les options et les environnements suivent le nouveau chemin.
+Fermer d'abord les sous-dossiers ouverts séparément comme racines.
+
+Dans **Folders**, faire glisser un fichier ou un sous-dossier sur un
+dossier de la **même arborescence**, y compris sa racine. Vérifier la destination
 puis choisir **Move** ou **Cancel**. Le fichier `.hurl.options` accompagne son
 fichier `.hurl` ; un dossier est déplacé avec tout son contenu. Les onglets
 ouverts suivent le nouveau chemin. Les conflits de noms bloquent l'opération.
-Enregistrer les documents concernés et arrêter les exécutions au préalable.
+Corriger les éventuelles erreurs d'enregistrement et arrêter les exécutions au préalable.
 Les chemins relatifs à l'intérieur des requêtes ne sont pas réécrits et les
 options héritées peuvent changer dans le nouveau dossier.
 
@@ -159,15 +233,36 @@ La sélection reste stable pendant que les fichiers suivants s'exécutent.
 **Skipped**. Les résultats restent disponibles jusqu'à la prochaine exécution
 du dossier ou la fermeture de son onglet.
 
-### Recherche dans les collections
+### Recherche dans les dossiers
 
-Contrairement au filtre de l'arborescence, **Search collections** cherche
-dans le contenu enregistré des fichiers `.hurl` des collections ouvertes,
+Contrairement au filtre de l'arborescence, **Search folders** cherche
+dans le contenu enregistré des fichiers `.hurl` des dossiers ouverts,
 y compris les dossiers repliés. Saisir du texte puis valider avec `Entrée`.
 La recherche est littérale, sans distinction de casse, et affiche les
 500 premières lignes correspondantes. Cliquer sur un résultat pour ouvrir
-et sélectionner la ligne. Les brouillons, fichiers d'environnement et
+et sélectionner la ligne. Les saisies non appliquées, fichiers d'environnement et
 secrets stockés séparément ne sont pas parcourus.
+
+### Édition assistée du fichier
+
+Dans un onglet fichier, **Assist** est activé par défaut. Cliquer sur une
+ligne Hurl ouvre le formulaire de la requête à droite, au-dessus de la
+réponse. Le contour rose relie la ligne à ce formulaire. Par exemple,
+cliquer sur la valeur d'un en-tête ouvre **Headers** et place le curseur
+dans cette valeur, même si plusieurs en-têtes ont le même nom.
+L'icône d'agrandissement à droite de l'URL ouvre la requête dans son propre
+onglet, sur la même section. Si cet onglet existe déjà, il est réactivé.
+
+Les modifications du formulaire mettent à jour le texte immédiatement
+et sont enregistrées automatiquement. Cliquer à nouveau sur la ligne entourée pour modifier
+directement le texte, ou désactiver **Assist** pour travailler en texte seul.
+Si une saisie ne peut pas être appliquée, la corriger ou utiliser **Discard
+edit** pour retrouver le dernier texte valide. **Run** dans la barre d'outils
+exécute le fichier en entier après enregistrement. Pour exécuter une requête,
+survoler la ligne de sa méthode : **Run request** remplace son numéro de ligne.
+Ce bouton ouvre la requête et lance **Send** avec le même réglage **Chain**
+que depuis l'arborescence. Les boutons d'exécution de la marge et de
+l'arborescence prennent un fond vert au survol.
 
 ### Formulaire de requête
 
@@ -196,11 +291,9 @@ saisir directement le texte Hurl :
   L'aide à la saisie dépend du type déclaré : booléens, choix, unités de durée,
   minimum numérique ou format attendu.
 
-Le formulaire ne réécrit que l'entrée éditée. Il conserve les fins de ligne du
-fichier mais peut normaliser la mise en forme et supprimer des commentaires
-internes à l'entrée. Pour les conserver à l'identique, éditer le fichier en texte.
-Un changement sur disque qui entre en conflit avec un brouillon bloque son
-enregistrement : copier le brouillon avant de fermer et rouvrir l'onglet.
+Le formulaire modifie les lignes concernées en conservant les fins de ligne
+du fichier et les commentaires non ciblés. Si le remplacement est ambigu,
+utiliser l'éditeur de texte.
 
 ### Éditeur Hurl
 
@@ -215,8 +308,8 @@ pour accepter une suggestion, `Échap` pour fermer la liste.
 Les boutons **Fold sections** et **Unfold sections** replient ou déplient les
 sections sans modifier le fichier. La coloration et les suggestions sont des
 aides à la saisie. Dans l'éditeur de fichier, `hurlfmt` vérifie la syntaxe à
-l'ouverture, à l'enregistrement et après 400 ms sans saisie. Le brouillon
-est transmis sur l'entrée standard, sans enregistrement ni exécution HTTP.
+l'ouverture, à l'enregistrement et après 400 ms sans saisie. Le texte
+est transmis sur l'entrée standard, sans exécution HTTP.
 Le client affiche la première erreur et souligne sa position quand `hurlfmt`
 l'indique. Si l'outil manque, un message signale que le texte n'a pas été vérifié.
 
@@ -235,7 +328,9 @@ vide. Les commandes disponibles dépendent de l'onglet actif.
 | `Ctrl+Maj+P` | Ouvrir la palette de commandes |
 | `Ctrl+Maj+F` | Chercher dans le contenu des fichiers Hurl |
 | `Ctrl+Espace` | Proposer des complétions dans l'éditeur (tous systèmes) |
-| `Ctrl+S` | Enregistrer |
+| `Ctrl+Z` | Annuler la dernière modification |
+| `Ctrl+Maj+Z` ou `Ctrl+Y` | Rétablir |
+| `Ctrl+S` | Enregistrer immédiatement sans attendre les 300 ms |
 | `Ctrl+Entrée` | Envoyer ou exécuter |
 | `Ctrl+W` | Fermer l'onglet |
 | `Ctrl+\` | Afficher ou masquer la barre latérale |
@@ -262,7 +357,7 @@ La configuration existante est reprise dans `dev.hurlui.desktop` sous le
 répertoire de configuration du système (`$XDG_CONFIG_HOME` ou `~/.config` sous
 Linux, `%APPDATA%` sous Windows, `~/Library/Application Support` sous macOS).
 `state.json` retient les dossiers, les environnements actifs, les préférences,
-l'état de l'arbre et les références des onglets (collection, chemin, numéro
+l'état de l'arbre et les références des onglets (dossier racine, chemin, numéro
 éventuel de requête et sélection). Un verrou interdit deux instances sur la même configuration ;
 le deuxième lancement ne ramène pas la première fenêtre au premier plan.
 
@@ -307,7 +402,7 @@ cargo +1.100.0 clippy --locked --manifest-path packages/hurlui/Cargo.toml --work
 Les [tests GPUI Kit](src/workspace/tests.rs) montent la vue de production sans
 serveur graphique, avec un profil temporaire. Ils pilotent les raccourcis, la
 saisie, la recherche, le catalogue d'options, l'enregistrement, les conflits,
-la complétion, le pliage, les diagnostics de brouillons, les variables,
+la complétion, le pliage, les diagnostics, l'annulation et le rétablissement, les variables,
 l'annulation par onglet, la sélection d'un échange HTTP dans la chronologie,
 les résultats par fichier d'un dossier, la palette, la restauration et
 la confirmation des déplacements. Les tests HTTP

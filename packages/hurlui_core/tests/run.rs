@@ -60,9 +60,16 @@ fn fixture(tag: &str) -> Option<Fixture> {
                 seen.lock().unwrap().push(h.value.to_string());
             }
             let json = header("Content-Type", "application/json");
-            let _ = match request.url() {
+            let _ = match request.url().split('?').next().unwrap() {
                 "/user" => request.respond(
                     tiny_http::Response::from_string(r#"{"name":"bob","id":7}"#).with_header(json),
+                ),
+                "/echo" => request.respond(
+                    tiny_http::Response::from_string(
+                        r#"{"token":"s3cr3t-value","other":"extra-test-key","ok":true}"#,
+                    )
+                    .with_header(json)
+                    .with_header(header("Set-Cookie", "session=s3cr3t-value; HttpOnly")),
                 ),
                 "/gzip" => {
                     let mut enc =
@@ -170,6 +177,40 @@ HTTP 200
 [Asserts]
 body contains "yes"
 "#;
+
+#[test]
+fn masks_echoed_secrets_and_hides_unfiltered_capture_bodies() {
+    let Some(fx) = fixture("redaction") else {
+        return;
+    };
+    let file = fx.file(
+        "echo",
+        "POST {{base_url}}/echo\nX-Token: {{token}}\n[BasicAuth]\nuser: {{token}}\n[Query]\nkey: {{query_key}}\n{\"token\":\"{{token}}\"}\nHTTP 200\n",
+    );
+    let result = fx.run(
+        &file,
+        json!({"extraArgs":"--secret api_key=extra-test-key --secret=query_key=a+b/c", "verbosity":"very-verbose"}),
+    );
+    assert_eq!(result["success"], true);
+    let entry = &result["entries"][0];
+    assert!(entry["curl_cmd"].as_str().unwrap().contains("***"));
+    assert_eq!(
+        entry["calls"][0]["response"]["body"]["text"],
+        r#"{"token":"***","other":"***","ok":true}"#
+    );
+    assert!(!result.to_string().contains("s3cr3t-value"));
+    assert!(!result.to_string().contains("extra-test-key"));
+    assert!(!result.to_string().to_lowercase().contains("a%2bb%2fc"));
+    assert!(!result.to_string().contains("dXNlcjpzM2NyM3QtdmFsdWU="));
+
+    let file = fx.file("capture", "GET {{base_url}}/echo\nHTTP 200\n[Captures]\nkey: jsonpath \"$.other\" redact # kept private\n");
+    let result = fx.run(&file, json!({}));
+    assert_eq!(result["success"], true);
+    let entry = &result["entries"][0];
+    assert_eq!(entry["captures"][0]["value"], "***");
+    assert_eq!(entry["calls"][0]["response"]["body"]["redacted"], true);
+    assert!(!result.to_string().contains("extra-test-key"));
+}
 
 #[test]
 fn runs_a_file_and_reports_entries() {

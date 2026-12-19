@@ -6,6 +6,7 @@ use gpui_kit::{App, AppContext, Entity, Image, ImageFormat, Window};
 use html5ever::{parse_document, serialize, tendril::TendrilSink};
 use markup5ever_rcdom::{NodeData, RcDom, SerializableHandle};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::sync::Arc;
 use tree_sitter::{Node, Parser};
@@ -13,7 +14,27 @@ use tree_sitter::{Node, Parser};
 use crate::editor::{Code, code};
 use crate::model::basename;
 
-pub const PANES: [&str; 6] = ["Response", "Raw", "Headers", "Timeline", "Tests", "Console"];
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Pane {
+    Raw,
+    #[default]
+    PrettyBody,
+    RawBody,
+    Headers,
+    Tests,
+    Timeline,
+    Console,
+}
+
+pub const PANES: [(Pane, &str); 7] = [
+    (Pane::Raw, "Raw"),
+    (Pane::PrettyBody, "Pretty body"),
+    (Pane::RawBody, "Raw body"),
+    (Pane::Headers, "Headers"),
+    (Pane::Tests, "Tests"),
+    (Pane::Timeline, "Timeline"),
+    (Pane::Console, "Console"),
+];
 const MAX_FOLDER_PAYLOAD: usize = 256 * 1024 * 1024;
 
 #[derive(Default)]
@@ -23,10 +44,12 @@ pub struct Results {
     pub failed: usize,
     pub duration_ms: u64,
     retained_bytes: usize,
-    pub reports: Vec<Value>,
+    // Keep file order even when a later file completes first.
+    pub reports: BTreeMap<usize, Value>,
     pub selected: usize,
     pub call: usize,
-    pub pane: usize,
+    pub show_request: bool,
+    pub pane: Pane,
     pub output: Option<Code>,
     pub preview: Option<Preview>,
     pub formatted: bool,
@@ -132,6 +155,59 @@ fn text(value: &Value) -> &str {
     value.as_str().unwrap_or_default()
 }
 
+fn headers(message: &Value) -> String {
+    let mut output = String::new();
+    for header in list(&message["headers"]) {
+        writeln!(
+            output,
+            "{}: {}",
+            text(&header["name"]),
+            text(&header["value"])
+        )
+        .unwrap();
+    }
+    output
+}
+
+fn sent_request(entry: &Value, request: &Value) -> String {
+    let mut output = format!(
+        "{} {}\n{}",
+        text(&request["method"]),
+        text(&request["url"]),
+        headers(request)
+    );
+    for (key, label) in [("query_string", "Query string"), ("cookies", "Cookies")] {
+        let values = list(&request[key]);
+        if !values.is_empty() {
+            writeln!(output, "\n{label}").unwrap();
+            for value in values {
+                writeln!(output, "{}={}", text(&value["name"]), text(&value["value"])).unwrap();
+            }
+        }
+    }
+    // Hurl reports the payload via the entry's cURL command, not per redirect.
+    if let Some(cmd) = entry["curl_cmd"].as_str().filter(|s| !s.is_empty()) {
+        write!(output, "\ncURL (entry #{})\n{cmd}", entry["index"]).unwrap();
+    }
+    output
+}
+
+fn raw_response(response: &Value) -> String {
+    let mut output = format!(
+        "{} {}\n{}\n",
+        response["http_version"].as_str().unwrap_or("HTTP"),
+        response["status"],
+        headers(response)
+    );
+    let body = &response["body"];
+    if let Some(raw) = body["text"].as_str() {
+        output.push_str(raw);
+    } else if body["redacted"] == true || body["size"].as_u64().is_some_and(|size| size > 0) {
+        output.push_str(&body_description(body));
+    }
+    output
+}
+
 pub fn outcome(report: &Value) -> &'static str {
     if report["cancelled"] == true {
         "Cancelled"
@@ -166,7 +242,7 @@ impl Results {
 
     fn exchanges(&self) -> impl Iterator<Item = (&Value, &Value)> {
         self.reports
-            .get(self.selected)
+            .get(&self.selected)
             .into_iter()
             .flat_map(|report| list(&report["entries"]))
             .flat_map(|entry| list(&entry["calls"]).iter().map(move |call| (entry, call)))
@@ -178,32 +254,33 @@ impl Results {
 
     pub fn select_report(&mut self, index: usize, window: &mut Window, cx: &mut App) {
         self.selected = index;
-        self.pane = if self.reports[index]["success"] == true {
-            0
+        self.show_request = false;
+        let count = self.calls().count();
+        self.pane = if count == 0 || self.reports[&index]["cancelled"] == true {
+            Pane::Tests
         } else {
-            4
+            Pane::PrettyBody
         };
-        self.call = self.calls().count().saturating_sub(1);
+        self.call = count.saturating_sub(1);
         self.timeline = Timeline::default();
         self.timing_details = false;
         self.formatted = false;
         self.refresh(window, cx);
     }
 
-    pub fn push(&mut self, mut report: Value, window: &mut Window, cx: &mut App) {
+    pub fn insert(&mut self, index: usize, mut report: Value, window: &mut Window, cx: &mut App) {
         if !self.files.is_empty() {
             if report["success"] == true {
                 self.passed += 1;
             } else if report["cancelled"] != true {
                 self.failed += 1;
             }
-            self.duration_ms += report["durationMs"].as_u64().unwrap_or_default();
             limit_folder_payload(&mut report, &mut self.retained_bytes);
         }
-        self.reports.push(report);
+        self.reports.insert(index, report);
         // A later completion must not replace the response the user is inspecting.
         if self.files.is_empty() || self.reports.len() == 1 {
-            self.select_report(self.reports.len() - 1, window, cx);
+            self.select_report(index, window, cx);
         }
     }
 
@@ -212,17 +289,26 @@ impl Results {
         self.notice = None;
         self.output = None;
         self.language = "text";
-        let Some(report) = self.reports.get(self.selected) else {
+        let Some(report) = self.reports.get(&self.selected) else {
             return;
         };
-        if self.pane == 3 && self.timeline.rows.is_empty() {
+        if !self.show_request && self.pane == Pane::Timeline && self.timeline.rows.is_empty() {
             self.timeline = Timeline::from_calls(self.calls());
         }
         let (entry, call) = self
             .exchanges()
             .nth(self.call)
             .unwrap_or((&Value::Null, &Value::Null));
-        if self.pane == 0
+        if self.show_request {
+            self.output = Some(code(
+                sent_request(entry, &call["request"]),
+                "text",
+                window,
+                cx,
+            ));
+            return;
+        }
+        if self.pane == Pane::PrettyBody
             && let Some(encoded) = call["response"]["body"]["base64"].as_str()
             && let Some(format) = ImageFormat::from_mime_type(&mime(&call["response"]))
         {
@@ -242,7 +328,8 @@ impl Results {
             return;
         }
         let (content, language) = match self.pane {
-            0 | 1 => {
+            Pane::Raw => (raw_response(&call["response"]), "text"),
+            Pane::PrettyBody | Pane::RawBody => {
                 let response = &call["response"];
                 let body = &response["body"];
                 let Some(raw) = body["text"].as_str() else {
@@ -260,7 +347,7 @@ impl Results {
                 let json =
                     mime.contains("json") || (!html && raw.trim_start().starts_with(['{', '[']));
                 let xml = !html && (mime.contains("xml") || raw.trim_start().starts_with('<'));
-                if self.pane == 1
+                if self.pane == Pane::RawBody
                     || body["truncated"] == true
                     || body["encoded"] == true
                     || body["omitted"] == true
@@ -312,19 +399,9 @@ impl Results {
                     (raw.to_owned(), if xml { "xml" } else { "text" })
                 }
             }
-            2 => {
-                let mut output = String::new();
-                for key in ["request", "response"] {
-                    writeln!(output, "{key}\n").unwrap();
-                    for h in list(&call[key]["headers"]) {
-                        writeln!(output, "{}: {}", text(&h["name"]), text(&h["value"])).unwrap();
-                    }
-                    output.push('\n');
-                }
-                (output, "text")
-            }
-            3 if call.is_null() => (text(&report["errors"]).to_owned(), "text"),
-            3 => (
+            Pane::Headers => (headers(&call["response"]), "text"),
+            Pane::Timeline if call.is_null() => (text(&report["errors"]).to_owned(), "text"),
+            Pane::Timeline => (
                 format!(
                     "#{}  {}\n{} {}  HTTP {}\n{:#}\n",
                     entry["index"],
@@ -336,7 +413,7 @@ impl Results {
                 ),
                 "text",
             ),
-            4 => {
+            Pane::Tests => {
                 let mut output = String::new();
                 if report["cancelled"] == true {
                     output.push_str("Execution cancelled.\n");
@@ -373,7 +450,7 @@ impl Results {
                 output.push_str(text(&report["errors"]));
                 (output, "text")
             }
-            _ => (
+            Pane::Console => (
                 format!(
                     "{}\n\n{}",
                     text(&report["command"]),
@@ -429,7 +506,9 @@ fn mime(response: &Value) -> String {
 
 fn body_description(body: &Value) -> String {
     let size = body["size"].as_u64().unwrap_or(0);
-    let label = if body["folderOmitted"] == true {
+    let label = if body["redacted"] == true {
+        "Body redacted by Hurl UI"
+    } else if body["folderOmitted"] == true {
         "Body omitted (folder memory limit)"
     } else if body["omitted"] == true {
         "Body omitted (run limit: 100 MB)"
@@ -654,11 +733,11 @@ mod tests {
             let report = json!({"success": true, "entries":[{"calls":[{"response":{
                 "status":200, "body":{"text":"ok"}
             }}]}]});
-            for _ in 0..51 {
-                results.push(report.clone(), w, cx);
+            for i in 0..51 {
+                results.insert(i, report.clone(), w, cx);
             }
             results.retained_bytes = super::MAX_FOLDER_PAYLOAD;
-            results.push(report, w, cx);
+            results.insert(51, report, w, cx);
             results.select_report(0, w, cx);
             assert_eq!(
                 results.output.as_ref().unwrap().read(cx).value().as_ref(),

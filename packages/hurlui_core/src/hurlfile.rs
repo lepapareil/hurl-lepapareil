@@ -837,9 +837,157 @@ enum Phase {
     RespBody,
 }
 
+/// The editable part represented by a range of source lines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    Docs,
+    Request,
+    Headers,
+    Query,
+    Cookies,
+    Auth,
+    Options,
+    Form,
+    Multipart,
+    Body,
+    Response,
+    ResponseHeaders,
+    Captures,
+    Asserts,
+    ResponseBody,
+}
+
+impl Part {
+    fn section(name: &str) -> Option<Self> {
+        match name {
+            "query" => Some(Self::Query),
+            "cookies" => Some(Self::Cookies),
+            "basicauth" => Some(Self::Auth),
+            "options" => Some(Self::Options),
+            "form" => Some(Self::Form),
+            "multipart" => Some(Self::Multipart),
+            "captures" => Some(Self::Captures),
+            "asserts" => Some(Self::Asserts),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceSpan {
+    pub entry: usize,
+    pub part: Part,
+    /// Zero-based item within the part. Section headings have no item.
+    pub row: Option<usize>,
+    pub lines: std::ops::Range<usize>,
+}
+
+pub fn parse_located(text: &str) -> (Vec<Entry>, Vec<SourceSpan>) {
+    let mut spans = vec![];
+    let entries = parse_with(text, |span| spans.push(span));
+    (entries, spans)
+}
+
+/// Project a form edit onto the original lines rather than reformatting the
+/// whole request on each keystroke. The returned line is zero-based.
+pub fn edit_draft(text: &str, entry: &Entry) -> Result<(String, usize), String> {
+    let (entries, spans) = parse_located(text);
+    let old = entries
+        .get(entry.index.wrapping_sub(1))
+        .ok_or("Request not found")?;
+    let baseline = serialize_entry(old, "\n");
+    let before: Vec<_> = baseline.lines().collect();
+    let serialized = checked_entry(entry, "\n")?;
+    let after: Vec<_> = serialized.lines().collect();
+    let start = before
+        .iter()
+        .zip(&after)
+        .take_while(|(a, b)| a == b)
+        .count();
+    if start == before.len() && start == after.len() {
+        return Ok((text.to_owned(), old.start_line));
+    }
+    let suffix = before[start..]
+        .iter()
+        .rev()
+        .zip(after[start..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let (_, canonical) = parse_located(&baseline);
+    let conflict = "Cannot safely match these lines. Edit the raw file instead.";
+    let locate = |line: usize| -> Result<usize, String> {
+        let target = canonical
+            .iter()
+            .find(|s| s.lines.contains(&line))
+            .ok_or(conflict)?;
+        let span = spans
+            .iter()
+            .find(|s| s.entry == old.index && s.part == target.part && s.row == target.row)
+            .ok_or(conflict)?;
+        let mapped = span.lines.start + (line - target.lines.start);
+        span.lines
+            .contains(&mapped)
+            .then_some(mapped)
+            .ok_or_else(|| conflict.into())
+    };
+    let end = before.len() - suffix;
+    let range = if start == end {
+        let at = if start == 0 {
+            locate(0)?
+        } else {
+            locate(start - 1)? + 1
+        };
+        at..at
+    } else {
+        let first = locate(start)?;
+        let last = locate(end - 1)?;
+        if last + 1 != first + end - start {
+            return Err(conflict.into());
+        }
+        first..last + 1
+    };
+    let (bom, contents) = split_bom(text);
+    let eol = detect_eol(contents);
+    let mut lines: Vec<_> = contents
+        .split('\n')
+        .map(|s| s.strip_suffix('\r').unwrap_or(s))
+        .collect();
+    let mut replacement = after[start..after.len() - suffix].to_vec();
+    let formatted;
+    if range.len() == 1
+        && replacement.len() == 1
+        && let Some(span) = spans.iter().find(|s| s.lines.contains(&range.start))
+        && span.lines.len() == 1
+        && !matches!(span.part, Part::Body | Part::ResponseBody | Part::Docs)
+    {
+        let line = lines[range.start];
+        let indent = &line[..line.len() - line.trim_start().len()];
+        let content = if matches!(span.part, Part::Captures | Part::Asserts) {
+            strip_comment_quoted(line)
+        } else {
+            strip_comment(line)
+        };
+        formatted = format!("{indent}{}{}", replacement[0], &line[content.len()..]);
+        replacement[0] = &formatted;
+    }
+    let line = range.start;
+    lines.splice(range, replacement);
+    let updated = format!("{bom}{}", lines.join(eol));
+    let parsed = parse(&updated);
+    if parsed.len() != entries.len() || serialize_entry(&parsed[old.index - 1], "\n") != serialized
+    {
+        return Err(conflict.into());
+    }
+    Ok((updated, line.min(parsed[old.index - 1].end_line)))
+}
+
 /// Parses the entries of a Hurl file. Never fails: lines that cannot be
 /// understood are kept as raw text in the closest body or section.
 pub fn parse(text: &str) -> Vec<Entry> {
+    parse_with(text, |_| {})
+}
+
+fn parse_with(text: &str, mut emit: impl FnMut(SourceSpan)) -> Vec<Entry> {
     // Hurl ignores a leading byte order mark: so must the entry numbering.
     let (_, text) = split_bom(text);
     let lines: Vec<&str> = text
@@ -863,6 +1011,12 @@ pub fn parse(text: &str) -> Vec<Entry> {
 
         if let Some((version, status)) = response_line(line) {
             if let Some(e) = entries.last_mut().filter(|e| !e.has_response) {
+                emit(SourceSpan {
+                    entry: e.index,
+                    part: Part::Response,
+                    row: None,
+                    lines: i..i + 1,
+                });
                 e.has_response = true;
                 e.version = version;
                 e.status = status;
@@ -875,16 +1029,33 @@ pub fn parse(text: &str) -> Vec<Entry> {
         }
 
         if let Some((method, url)) = request_line(line) {
+            let index = entries.len() + 1;
+            let mut doc_row = 0;
             let docs = lines[next_start..i]
                 .iter()
-                .filter_map(|l| {
+                .enumerate()
+                .filter_map(|(offset, l)| {
                     let c = l.trim().strip_prefix('#')?;
+                    let line = next_start + offset;
+                    emit(SourceSpan {
+                        entry: index,
+                        part: Part::Docs,
+                        row: Some(doc_row),
+                        lines: line..line + 1,
+                    });
+                    doc_row += 1;
                     Some(c.strip_prefix(' ').unwrap_or(c).trim_end().to_string())
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
+            emit(SourceSpan {
+                entry: index,
+                part: Part::Request,
+                row: None,
+                lines: i..i + 1,
+            });
             entries.push(Entry {
-                index: entries.len() + 1,
+                index,
                 start_line: next_start,
                 end_line: i,
                 docs,
@@ -933,6 +1104,14 @@ pub fn parse(text: &str) -> Vec<Entry> {
                         content: String::new(),
                     });
                 }
+            }
+            if let Some(part) = Part::section(section) {
+                emit(SourceSpan {
+                    entry: e.index,
+                    part,
+                    row: None,
+                    lines: i..i + 1,
+                });
             }
             e.end_line = i;
             next_start = i + 1;
@@ -1012,6 +1191,33 @@ pub fn parse(text: &str) -> Vec<Entry> {
             }
         }
         if let Some(j) = consumed {
+            let item = match phase {
+                Phase::ReqHeaders => Some((Part::Headers, e.headers.len())),
+                Phase::RespHeaders => Some((Part::ResponseHeaders, e.response_headers.len())),
+                _ => Part::section(section).map(|part| {
+                    (
+                        part,
+                        match part {
+                            Part::Query => e.query.len(),
+                            Part::Form => e.form.len(),
+                            Part::Multipart => e.multipart.len(),
+                            Part::Cookies => e.cookies.len(),
+                            Part::Options => e.options.len(),
+                            Part::Captures => e.captures.len(),
+                            Part::Asserts => e.asserts.len(),
+                            _ => 1,
+                        },
+                    )
+                }),
+            };
+            if let Some((part, count)) = item {
+                emit(SourceSpan {
+                    entry: e.index,
+                    part,
+                    row: Some(count - 1),
+                    lines: i..j + 1,
+                });
+            }
             e.end_line = j;
             next_start = j + 1;
             i = j + 1;
@@ -1020,6 +1226,16 @@ pub fn parse(text: &str) -> Vec<Entry> {
 
         // Everything else is a body.
         let (next, body, raw) = consume_body(&lines, i, &mut xml_budget);
+        emit(SourceSpan {
+            entry: e.index,
+            part: if in_request {
+                Part::Body
+            } else {
+                Part::ResponseBody
+            },
+            row: None,
+            lines: i..next,
+        });
         if in_request {
             if phase == Phase::ReqBody {
                 // Unexpected content after a body: keep it verbatim.
@@ -1362,6 +1578,56 @@ pub fn delete_entry(text: &str, index: usize) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn located_parts_follow_the_parser_across_bodies_and_duplicate_rows() {
+        let source = "\u{feff}# A\r\nPOST https://one\r\n[QueryStringParams]\r\nx: 1\r\n[Query]\r\nx: 2\r\n```text\r\nGET https://not-a-request\r\n```\r\nHTTP 200\r\nX: 1\r\n[Captures]\r\nid: status\r\n[Asserts]\r\nbody == ```\r\nHi\r\n```\r\n\r\nGET https://two\r\nX: second\r\n";
+        let (entries, spans) = super::parse_located(source);
+        assert_eq!(entries.len(), 2);
+        let at = |line| {
+            spans
+                .iter()
+                .find(|s| s.lines.contains(&line))
+                .map(|s| (s.entry, s.part, s.row))
+        };
+        use super::Part::*;
+        assert_eq!(at(0), Some((1, Docs, Some(0))));
+        assert_eq!(at(5), Some((1, Query, Some(1))));
+        assert_eq!(at(7), Some((1, Body, None)));
+        assert_eq!(at(10), Some((1, ResponseHeaders, Some(0))));
+        assert_eq!(at(12), Some((1, Captures, Some(0))));
+        assert_eq!(at(15), Some((1, Asserts, Some(0))));
+        assert_eq!(at(17), None);
+        assert_eq!(at(19), Some((2, Headers, Some(0))));
+        let mut entry = entries[0].clone();
+        entry.query[1].value = "three".into();
+        assert_eq!(
+            super::edit_draft(source, &entry).unwrap(),
+            (source.replace("x: 2", "x: three"), 5)
+        );
+    }
+
+    #[test]
+    fn draft_edits_keep_the_rest_of_the_source_intact() {
+        let text = "# A\n\n# B\nGET https://one\n# note\nHTTP 200\n[Asserts]\nbody == ```\nold\n```\n\nGET https://two";
+        let mut entry = super::parse(text).remove(0);
+        entry.docs = "A\nDetails".into();
+        let (updated, _) = super::edit_draft(text, &entry).unwrap();
+        assert_eq!(updated, text.replace("# B", "# Details"));
+        entry.asserts[0].value = "```\nnew\ntext\n```".into();
+        let (updated, _) = super::edit_draft(&updated, &entry).unwrap();
+        assert!(updated.contains("body == ```\nnew\ntext\n```\n\nGET https://two"));
+        entry.query.push(super::KeyValue {
+            name: "page".into(),
+            value: "2".into(),
+        });
+        let (added, _) = super::edit_draft(&updated, &entry).unwrap();
+        assert_eq!(added, updated.replace("# note", "[Query]\npage: 2\n# note"));
+        entry.query.clear();
+        assert_eq!(super::edit_draft(&added, &entry).unwrap().0, updated);
+        entry.url.clear();
+        assert!(super::edit_draft(&updated, &entry).is_err());
+    }
+
     use super::*;
 
     /// The predicates offered by the editor of asserts are the ones of

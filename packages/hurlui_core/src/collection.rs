@@ -744,6 +744,7 @@ pub fn create_file(parent: &str, name: &str, entry: Option<&Entry>) -> Result<St
 }
 
 pub fn rename_path(path: &str, name: &str) -> Result<String, String> {
+    check_name(name)?;
     let from = Path::new(path);
     let name = if from.is_file() && is_hurl(from) {
         with_hurl_extension(name)
@@ -754,31 +755,32 @@ pub fn rename_path(path: &str, name: &str) -> Result<String, String> {
         .parent()
         .ok_or_else(|| format!("{path} has no parent directory"))?;
     let to = new_child(&display(parent), &name)?;
-    // Its options file is named after it: taken before the name changes.
-    let options_from = options_path(path);
-    fs::rename(from, &to).map_err(|e| io_err(from, e))?;
-    // The options follow: the file of a folder is now in the renamed folder.
-    let options_from = if to.is_dir() {
-        to.join(file_name(&options_from))
-    } else {
-        options_from
-    };
-    let options_to = options_path(&display(&to));
-    if options_from.is_file() && !options_to.exists() {
-        fs::rename(&options_from, &options_to).map_err(|e| io_err(&options_from, e))?;
+    move_with_options(from, &to)
+}
+
+pub fn rename_folder(config_dir: &Path, path: &str, name: &str) -> Result<String, String> {
+    let from = Path::new(path);
+    if !from.is_dir() || from.is_symlink() || config_dir.starts_with(from) {
+        return Err(format!("Cannot rename this folder: {path}"));
     }
-    Ok(display(&to))
+    let renamed = rename_path(path, name)?;
+    if let Err(error) = store::relocate_folder_secrets(config_dir, from, Path::new(&renamed)) {
+        move_with_options(Path::new(&renamed), from)
+            .map_err(|e| format!("{error}; cannot undo rename: {e}"))?;
+        return Err(error);
+    }
+    Ok(renamed)
 }
 
 /// Check each component below the collection root without following links.
 pub fn check_collection_path(root: &Path, path: &Path) -> Result<(), String> {
     let relative = path
         .strip_prefix(root)
-        .map_err(|_| "Path outside collection")?;
+        .map_err(|_| "Path outside the open folder")?;
     let mut current = root.to_owned();
     for (depth, component) in relative.components().enumerate() {
         let std::path::Component::Normal(name) = component else {
-            return Err("Invalid collection path".into());
+            return Err("Invalid folder path".into());
         };
         current.push(name);
         let meta = fs::symlink_metadata(&current).map_err(|e| io_err(&current, e))?;
@@ -786,10 +788,7 @@ pub fn check_collection_path(root: &Path, path: &Path) -> Result<(), String> {
             || depth > MAX_DEPTH
             || !(meta.is_dir() && depth < MAX_DEPTH || meta.is_file() && is_hurl(&current))
         {
-            return Err(format!(
-                "Not a collection file or folder: {}",
-                current.display()
-            ));
+            return Err(format!("Not a Hurl file or folder: {}", current.display()));
         }
     }
     Ok(())
@@ -821,18 +820,24 @@ pub fn move_path(root: &str, path: &str, destination: &str) -> Result<String, St
     if from == root || folder.starts_with(from) {
         return Err("Cannot move a folder into itself or its descendants".into());
     }
-    let file = from.is_file();
     let to = new_child(destination, &file_name(from))?;
-    let ensure_free = |p: &Path| match fs::symlink_metadata(p) {
-        Ok(_) => Err(format!("{} already exists", p.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(io_err(p, e)),
+    move_with_options(from, &to)
+}
+
+fn move_with_options(from: &Path, to: &Path) -> Result<String, String> {
+    let folder = from.is_dir();
+    let mut options = options_path(&display(from));
+    let target = if folder {
+        from.join(format!("{}.{OPTIONS_EXTENSION}", file_name(to)))
+    } else {
+        options_path(&display(to))
     };
-    ensure_free(&to)?;
-    let options = options_path(path);
-    let target = options_path(&display(&to));
-    let sidecar = if file {
-        ensure_free(&target)?;
+    let sidecar = if options != target {
+        match fs::symlink_metadata(&target) {
+            Ok(_) => return Err(format!("{} already exists", target.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(io_err(&target, e)),
+        }
         match fs::symlink_metadata(&options) {
             Ok(meta) if meta.is_file() => true,
             Ok(_) => return Err(format!("{} is not a regular file", options.display())),
@@ -842,14 +847,20 @@ pub fn move_path(root: &str, path: &str, destination: &str) -> Result<String, St
     } else {
         false
     };
-    move_without_replace(from, &to).map_err(|e| io_err(from, e))?;
-    if sidecar && let Err(error) = move_without_replace(&options, &target) {
-        let error = io_err(&options, error);
-        move_without_replace(&to, from)
-            .map_err(|e| format!("{error}; cannot undo move: {}", io_err(&to, e)))?;
-        return Err(error);
+    move_without_replace(from, to).map_err(|e| io_err(from, e))?;
+    if sidecar {
+        // A folder's options moved with it but still bear its old name.
+        if folder {
+            options = to.join(file_name(&options));
+        }
+        if let Err(error) = move_without_replace(&options, &options_path(&display(to))) {
+            let error = io_err(&options, error);
+            move_without_replace(to, from)
+                .map_err(|e| format!("{error}; cannot undo move: {}", io_err(to, e)))?;
+            return Err(error);
+        }
     }
-    Ok(display(&to))
+    Ok(display(to))
 }
 
 pub fn clone_file(path: &str, name: &str) -> Result<String, String> {
@@ -978,6 +989,37 @@ mod tests {
         assert!(check_collection_path(Path::new(&root), &link.join("outside.hurl")).is_err());
         std::os::unix::fs::symlink(other, Path::new(&folder).join("request.hurl")).unwrap();
         assert!(move_path(&root, &file, &folder).is_err());
+    }
+
+    #[test]
+    fn rename_folder_preserves_secrets_and_refuses_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path();
+        let root = create_folder(&display(config), "api").unwrap();
+        let destination = display(&config.join("service"));
+        let secret = [KeyValue {
+            name: "test".into(),
+            value: "example".into(),
+        }];
+        store::set_secrets(config, &root, "dev", Some(&secret)).unwrap();
+        store::set_secrets(config, &destination, "other", Some(&secret)).unwrap();
+        fs::write(options_path(&root), "--location\n").unwrap();
+        assert!(rename_folder(config, &root, "service").is_err());
+        assert!(options_path(&root).is_file());
+        assert!(!Path::new(&destination).exists());
+        assert_eq!(store::secrets(config, &destination, "other"), secret);
+        store::set_secrets(config, &destination, "other", None).unwrap();
+        let collision = Path::new(&root).join("service.options");
+        fs::write(&collision, "keep").unwrap();
+        assert!(rename_folder(config, &root, "service").is_err());
+        assert_eq!(fs::read_to_string(&collision).unwrap(), "keep");
+        fs::remove_file(collision).unwrap();
+        assert_eq!(
+            rename_folder(config, &root, "service").unwrap(),
+            destination
+        );
+        assert_eq!(store::secrets(config, &destination, "dev"), secret);
+        assert!(store::secrets(config, &root, "dev").is_empty());
     }
 
     #[test]

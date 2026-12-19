@@ -521,7 +521,11 @@ fn quote(arg: &str) -> String {
 
 /// Command line of `hurl` for this request. The names of the options come
 /// from the catalog of options shared with Hurl (see [`options`]).
-fn arguments(req: &RunRequest, report_dir: &Path) -> Result<Vec<String>, String> {
+fn arguments(
+    req: &RunRequest,
+    report_dir: &Path,
+    redacted_capture: bool,
+) -> Result<Vec<String>, String> {
     let mut args = vec![
         req.file.clone(),
         options::cli(options::REPORT_JSON)?,
@@ -529,10 +533,13 @@ fn arguments(req: &RunRequest, report_dir: &Path) -> Result<Vec<String>, String>
         options::cli(options::NO_OUTPUT)?,
         options::cli(options::NO_COLOR)?,
     ];
-    match req.verbosity.as_str() {
-        "verbose" => args.push(options::cli(options::VERBOSE)?),
-        "very-verbose" => args.push(options::cli(options::VERY_VERBOSE)?),
-        _ => {}
+    // Hurl refuses immediate verbose logging before a `redact` capture is evaluated.
+    if !redacted_capture {
+        match req.verbosity.as_str() {
+            "verbose" => args.push(options::cli(options::VERBOSE)?),
+            "very-verbose" => args.push(options::cli(options::VERY_VERBOSE)?),
+            _ => {}
+        }
     }
     if let Some(n) = req.from_entry {
         args.extend([options::cli(options::FROM_ENTRY)?, n.to_string()]);
@@ -552,6 +559,151 @@ fn arguments(req: &RunRequest, report_dir: &Path) -> Result<Vec<String>, String>
     args.extend(options::arguments(&req.options)?);
     args.extend(req.extra_args.split_whitespace().map(str::to_string));
     Ok(args)
+}
+
+fn captures_secret(source: &str, req: &RunRequest) -> bool {
+    source.contains("redact")
+        && crate::hurlfile::parse(source).iter().any(|entry| {
+            req.from_entry
+                .is_none_or(|start| entry.index >= start as usize)
+                && req.to_entry.is_none_or(|end| entry.index <= end as usize)
+                && entry
+                    .captures
+                    .iter()
+                    .any(|kv| kv.value.trim_end().ends_with("redact"))
+        })
+}
+
+// Hurl masks report fields, but its separate body files contain the original bytes.
+// Never send those bytes to a renderer if only Hurl knows the masking values.
+#[derive(Default)]
+struct Redaction {
+    values: Vec<String>,
+    hide_bodies: bool,
+}
+
+impl Redaction {
+    fn new(secrets: &[KeyValue], args: &[String], redacted_capture: bool) -> Result<Self, String> {
+        let mut values: Vec<_> = secrets.iter().map(|s| s.value.clone()).collect();
+        for (key, value) in std::env::vars_os() {
+            if key.to_str().is_some_and(|k| k.starts_with("HURL_SECRET_"))
+                && let Ok(value) = value.into_string()
+            {
+                values.push(value);
+            }
+        }
+        let secret = options::cli("secret")?;
+        let file = options::cli("secrets_file")?;
+        let mut hide_bodies = redacted_capture;
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            let (name, inline) = arg
+                .split_once('=')
+                .map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
+            if name == secret {
+                if let Some(value) = inline.or_else(|| args.next().map(String::as_str)) {
+                    values.push(value.split_once('=').map_or(value, |(_, v)| v).to_owned());
+                }
+            } else if name == file {
+                hide_bodies = true;
+            }
+        }
+        let config = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|path| PathBuf::from(path).join(".config")));
+        if let Some(dir) = config {
+            match fs::read_to_string(dir.join("hurl/config")) {
+                Ok(text) => {
+                    hide_bodies |= text
+                        .lines()
+                        .any(|line| line.trim_start().starts_with(&secret));
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(_) => hide_bodies = true,
+            }
+        }
+        values.retain(|s| !s.is_empty());
+        let escaped: Vec<_> = values
+            .iter()
+            .filter_map(|s| {
+                let json = Value::String(s.clone()).to_string();
+                let escaped = &json[1..json.len() - 1];
+                (escaped != s).then(|| escaped.to_owned())
+            })
+            .collect();
+        values.extend(escaped);
+        Ok(Self {
+            values,
+            hide_bodies,
+        })
+    }
+
+    fn prepare(&mut self) {
+        // Mask longer values first so a shorter shared prefix cannot expose a suffix.
+        self.values
+            .sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        self.values.dedup();
+    }
+
+    // The report masks decoded query values, but the URL and Basic authorization
+    // header can still carry their encoded counterparts. Cover the trace too.
+    fn include_request(&mut self, request: &Value) {
+        if self.values.is_empty() && !self.hide_bodies {
+            return;
+        }
+        for name in ["Authorization", "Proxy-Authorization"] {
+            if let Some((scheme, token)) =
+                header_value(&request["headers"], name).and_then(|v| v.split_once(' '))
+                && scheme.eq_ignore_ascii_case("Basic")
+                && !token.is_empty()
+                && token != "***"
+            {
+                self.values.push(token.to_owned());
+            }
+        }
+        if let Some((_, query)) = request["url"].as_str().and_then(|url| url.split_once('?'))
+            && let Some(params) = request["query_string"].as_array()
+        {
+            let pairs = query
+                .split('#')
+                .next()
+                .unwrap_or_default()
+                .split('&')
+                .filter(|p| !p.is_empty());
+            for (pair, param) in pairs.zip(params) {
+                if param["value"].as_str().is_some_and(|v| v.contains("***"))
+                    && let Some((_, value)) = pair.split_once('=')
+                    && !value.is_empty()
+                    && !value.contains("***")
+                {
+                    self.values.push(value.to_owned());
+                }
+            }
+        }
+    }
+
+    fn mask_fields(&self, data: &mut Value) {
+        match data {
+            Value::String(text) => self.mask(text),
+            Value::Array(items) => items.iter_mut().for_each(|v| self.mask_fields(v)),
+            Value::Object(fields) => {
+                for (name, value) in fields {
+                    if name != "body" || !value.is_object() {
+                        self.mask_fields(value);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn mask(&self, text: &mut String) {
+        for value in &self.values {
+            if text.contains(value) {
+                *text = text.replace(value, "***");
+            }
+        }
+    }
 }
 
 /// Whether this line was written by `bounded_output` where it dropped output:
@@ -682,7 +834,12 @@ impl BodyBudget {
 
 /// Replaces the path of a stored response body by its content, or by its
 /// description only (`omitted`) when the budget of the run does not allow it.
-fn load_body(report_dir: &Path, response: &mut Value, budget: &mut BodyBudget) {
+fn load_body(
+    report_dir: &Path,
+    response: &mut Value,
+    budget: &mut BodyBudget,
+    redaction: &Redaction,
+) {
     let Some(rel) = response
         .get("body")
         .and_then(Value::as_str)
@@ -708,6 +865,10 @@ fn load_body(report_dir: &Path, response: &mut Value, budget: &mut BodyBudget) {
         response["body"] = Value::Null;
         return;
     };
+    if redaction.hide_bodies && size > 0 {
+        response["body"] = json!({"size": size, "redacted": true});
+        return;
+    }
     if !budget.allows(size, coding) {
         // Not read at all. `encoded` is what it would most likely be: only
         // reading tells that a body is not what its header says.
@@ -730,7 +891,8 @@ fn load_body(report_dir: &Path, response: &mut Value, budget: &mut BodyBudget) {
         "encoded": encoding.is_some() && !decoded,
     });
     match String::from_utf8(bytes) {
-        Ok(text) => {
+        Ok(mut text) => {
+            redaction.mask(&mut text);
             budget.loaded += text.len();
             body["text"] = Value::String(text);
         }
@@ -739,9 +901,19 @@ fn load_body(report_dir: &Path, response: &mut Value, budget: &mut BodyBudget) {
             let bytes = e.into_bytes();
             if truncated && bytes.len() - valid < 4 {
                 // Text whose last character was cut by the truncation.
-                budget.loaded += valid;
-                body["text"] = Value::String(String::from_utf8_lossy(&bytes[..valid]).into_owned());
+                let mut text = String::from_utf8_lossy(&bytes[..valid]).into_owned();
+                redaction.mask(&mut text);
+                budget.loaded += text.len();
+                body["text"] = Value::String(text);
             } else if image && !truncated && bytes.len() <= MAX_IMAGE_SIZE {
+                if redaction
+                    .values
+                    .iter()
+                    .any(|s| bytes.windows(s.len()).any(|w| w == s.as_bytes()))
+                {
+                    response["body"] = json!({"size": size, "redacted": true});
+                    return;
+                }
                 budget.loaded += bytes.len();
                 body["base64"] =
                     Value::String(base64::engine::general_purpose::STANDARD.encode(bytes));
@@ -827,9 +999,14 @@ fn attach_errors(entries: &mut [Value], errors: &str) {
 }
 
 /// Reads `report.json` and returns `(success, entries)`.
-fn read_report(report_dir: &Path, source: &str, errors: &str) -> Option<(bool, Value)> {
+fn read_report(
+    report_dir: &Path,
+    source: &str,
+    errors: &str,
+    redaction: &mut Redaction,
+) -> Option<(bool, Value)> {
     let budget = BodyBudget::new(MAX_BODY_SIZE, MAX_RUN_BODIES);
-    read_report_within(report_dir, source, errors, budget)
+    read_report_within(report_dir, source, errors, budget, redaction)
 }
 
 /// `read_report` with the given limits on the bodies which are loaded.
@@ -838,6 +1015,7 @@ fn read_report_within(
     source: &str,
     errors: &str,
     mut budget: BodyBudget,
+    redaction: &mut Redaction,
 ) -> Option<(bool, Value)> {
     let text = fs::read_to_string(report_dir.join("report.json")).ok()?;
     let report: Value = serde_json::from_str(&text).ok()?;
@@ -848,6 +1026,17 @@ fn read_report_within(
         .unwrap_or(false);
     let lines: Vec<&str> = source.lines().collect();
     if let Some(entries) = file.get_mut("entries").and_then(Value::as_array_mut) {
+        redaction.hide_bodies |= entries.iter().any(|entry| {
+            entry["captures"]
+                .as_array()
+                .is_some_and(|captures| captures.iter().any(|c| c["value"] == "***"))
+        });
+        for entry in entries.iter() {
+            for call in entry["calls"].as_array().into_iter().flatten() {
+                redaction.include_request(&call["request"]);
+            }
+        }
+        redaction.prepare();
         // Backwards, so that the budget goes first to the bodies which are
         // the most likely to be looked at: a request sent with the ones it
         // depends on is the last entry of the run, and the call shown for an
@@ -857,7 +1046,7 @@ fn read_report_within(
             if let Some(calls) = entry.get_mut("calls").and_then(Value::as_array_mut) {
                 for call in calls.iter_mut().rev() {
                     if let Some(response) = call.get_mut("response") {
-                        load_body(report_dir, response, &mut budget);
+                        load_body(report_dir, response, &mut budget, redaction);
                     }
                 }
             }
@@ -873,6 +1062,11 @@ fn read_report_within(
     }
     if let Some(entries) = file.get_mut("entries").and_then(Value::as_array_mut) {
         attach_errors(entries, errors);
+        if !redaction.values.is_empty() {
+            entries
+                .iter_mut()
+                .for_each(|entry| redaction.mask_fields(entry));
+        }
     }
     Some((success, file["entries"].take()))
 }
@@ -953,7 +1147,9 @@ pub(crate) fn execute(
     let report_dir = run_dir()?;
     let report_dir = report_dir.path();
 
-    let args = arguments(req, report_dir)?;
+    let redacted_capture = captures_secret(&source, req);
+    let args = arguments(req, report_dir, redacted_capture)?;
+    let mut redaction = Redaction::new(secrets, &args, redacted_capture)?;
     let mut cmd = command(&hurl);
     cmd.args(&args)
         .stdin(Stdio::null())
@@ -967,15 +1163,9 @@ pub(crate) fn execute(
     for s in secrets {
         cmd.env(format!("HURL_SECRET_{}", s.name), &s.value);
     }
-    let shown = std::iter::once(hurl.to_string_lossy().into_owned())
-        .chain(args.iter().cloned())
-        .map(|a| quote(&a))
-        .collect::<Vec<_>>()
-        .join(" ");
-
     let started = Instant::now();
     let mut cancelled = cancel.flag.load(Ordering::SeqCst);
-    let (status, stderr) = if cancelled {
+    let (status, mut stderr) = if cancelled {
         (None, String::new())
     } else {
         let mut child = cmd
@@ -1001,8 +1191,21 @@ pub(crate) fn execute(
     };
     let duration = started.elapsed().as_millis() as u64;
 
-    let errors = error_lines(&stderr);
-    let report = read_report(report_dir, &source, &errors);
+    let mut errors = error_lines(&stderr);
+    let report = read_report(report_dir, &source, &errors, &mut redaction);
+    if report.is_none() {
+        redaction.prepare();
+    }
+    let shown = std::iter::once(hurl.to_string_lossy().into_owned())
+        .chain(args)
+        .map(|mut arg| {
+            redaction.mask(&mut arg);
+            quote(&arg)
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    redaction.mask(&mut stderr);
+    redaction.mask(&mut errors);
     let exit_code = status.and_then(|s| s.code());
     let (success, entries) = match report {
         Some((success, entries)) => (success && !cancelled, entries),
@@ -1081,7 +1284,7 @@ mod tests {
             extra_args: "--retry 2".into(),
             ..RunRequest::default()
         };
-        let args = arguments(&req, Path::new("/tmp/r")).unwrap();
+        let args = arguments(&req, Path::new("/tmp/r"), false).unwrap();
         assert_eq!(
             args,
             [
@@ -1107,7 +1310,7 @@ mod tests {
             ..RunRequest::default()
         };
         assert_eq!(
-            arguments(&unknown, Path::new("/tmp/r")).unwrap_err(),
+            arguments(&unknown, Path::new("/tmp/r"), false).unwrap_err(),
             "unknown hurl option: --nope"
         );
         assert_eq!(quote("a b.hurl"), "'a b.hurl'");
@@ -1181,6 +1384,7 @@ mod tests {
                 dir.path(),
                 &mut response,
                 &mut BodyBudget::new(MAX_BODY_SIZE, MAX_RUN_BODIES),
+                &Redaction::default(),
             );
             response["body"].take()
         };
@@ -1233,8 +1437,14 @@ mod tests {
             .collect();
         let report = json!([{ "success": true, "entries": entries }]);
         fs::write(dir.join("report.json"), report.to_string()).unwrap();
-        let (success, entries) =
-            read_report_within(dir, "", "", BodyBudget::new(per_body, per_run)).unwrap();
+        let (success, entries) = read_report_within(
+            dir,
+            "",
+            "",
+            BodyBudget::new(per_body, per_run),
+            &mut Redaction::default(),
+        )
+        .unwrap();
         assert!(success);
         entries
     }

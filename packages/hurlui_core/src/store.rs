@@ -177,6 +177,41 @@ pub fn check_secrets(config_dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("{e}. Fix or remove this file before editing environments"))
 }
 
+pub(crate) fn relocate_folder_secrets(
+    config_dir: &Path,
+    from: &Path,
+    to: &Path,
+) -> Result<(), String> {
+    let path = secrets_path(config_dir);
+    let Some(mut all) = read_json(&path)? else {
+        return Ok(());
+    };
+    let folders = all
+        .as_object_mut()
+        .ok_or_else(|| format!("{}: not a JSON object", path.display()))?;
+    let mut moved = Map::new();
+    for (key, value) in folders.iter() {
+        let folder = Path::new(key);
+        if folder.starts_with(to) {
+            return Err("The destination already has saved environment secrets".into());
+        }
+        if let Ok(suffix) = folder.strip_prefix(from) {
+            let new = if suffix.as_os_str().is_empty() {
+                to.to_path_buf()
+            } else {
+                to.join(suffix)
+            };
+            moved.insert(new.to_string_lossy().into_owned(), value.clone());
+        }
+    }
+    if moved.is_empty() {
+        return Ok(());
+    }
+    folders.retain(|key, _| !Path::new(key).starts_with(from));
+    folders.extend(moved);
+    write_json(&path, &all, true)
+}
+
 pub fn set_secrets(
     config_dir: &Path,
     collection: &str,
