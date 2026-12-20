@@ -59,6 +59,7 @@ struct Tab {
     autosave: Option<Task<()>>,
     save_error: Option<String>,
     results: Results,
+    run_mode: RunMode,
     running: Option<Running>,
     message: String,
     warning: Option<String>,
@@ -739,6 +740,7 @@ impl Workspace {
             autosave: None,
             save_error: None,
             results: Results::default(),
+            run_mode: RunMode::Sequential,
             running: None,
             message: "Ready".into(),
             warning: None,
@@ -887,7 +889,8 @@ impl Workspace {
             self.flush_pending(self.active, window, cx);
             self.show_runner(row);
             if self.tabs[self.active].running.is_none() {
-                self.run_with_mode(mode, window, cx)?;
+                self.tabs[self.active].run_mode = mode;
+                self.run(window, cx)?;
             }
         }
         Ok(())
@@ -1376,15 +1379,6 @@ impl Workspace {
     }
 
     fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
-        self.run_with_mode(RunMode::Sequential, window, cx)
-    }
-
-    fn run_with_mode(
-        &mut self,
-        mode: RunMode,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Result<(), String> {
         if self.quitting
             || self
                 .tabs
@@ -1470,7 +1464,7 @@ impl Workspace {
         {
             return Err("Request changed on disk. Reopen it before sending.".into());
         }
-        let limit = if folder_run && mode == RunMode::Parallel {
+        let limit = if folder_run && tab.run_mode == RunMode::Parallel {
             self.settings.folder_jobs(folder, &tab.path)?
         } else {
             1

@@ -10,7 +10,9 @@ use crate::editor::{Dirty, Form, Pair, SECTIONS};
 use crate::results::{self, PANES, Pane, Preview, Results};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{TestSupportExt, Transition, transition};
-use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariant, ButtonVariants};
+use gpui_kit::component::button::{
+    Button, ButtonCustomVariant, ButtonGroup, ButtonVariant, ButtonVariants,
+};
 use gpui_kit::component::command::{Command, CommandItem, CommandState};
 use gpui_kit::component::input::{
     Editor, GutterColumn, Input, InputHitArea, Redo, Textarea, TextareaState, Undo,
@@ -150,22 +152,35 @@ fn run_button(id: impl Into<ElementId>, label: &'static str, cx: &App) -> Button
         .size_full()
 }
 
-fn run_mode_buttons(
-    sequential: &'static str,
-    parallel: &'static str,
-    cx: &App,
-) -> [(Button, RunMode); 2] {
-    [
-        (
-            run_button(sequential, "Run sequentially", cx).icon(IconName::ListOrdered),
-            RunMode::Sequential,
-        ),
-        (
-            run_button(parallel, "Run in parallel", cx).icon(IconName::Split),
-            RunMode::Parallel,
-        ),
-    ]
-    .map(|(button, mode)| (button.small().size(px(26.)), mode))
+impl RunMode {
+    fn icon(self) -> IconName {
+        match self {
+            Self::Sequential => IconName::ListOrdered,
+            Self::Parallel => IconName::Split,
+        }
+    }
+}
+
+fn runner_mode_switch(selected: RunMode, cx: &Cx) -> ButtonGroup {
+    ButtonGroup::new("runner-mode").children(
+        [
+            ("runner-sequential", "Sequential mode", RunMode::Sequential),
+            ("runner-parallel", "Parallel mode", RunMode::Parallel),
+        ]
+        .map(|(id, label, mode)| {
+            Button::new(id)
+                .icon(mode.icon())
+                .tooltip(label)
+                .accessibility_label(label)
+                .selected(mode == selected)
+                .aria_selected(mode == selected)
+                .when(mode == selected, |b| b.bg(cx.theme().ring.opacity(0.14)))
+                .on_click(cx.listener(move |ui, _, _, cx| {
+                    ui.tabs[ui.active].run_mode = mode;
+                    cx.notify();
+                }))
+        }),
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -353,7 +368,31 @@ fn caption(label: &'static str, cx: &App) -> Div {
         .child(label)
 }
 
-fn badge(text: impl Into<SharedString>, color: Hsla) -> Div {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BadgeTone {
+    Info,
+    Muted,
+    Success,
+    Failure,
+}
+
+impl BadgeTone {
+    fn is_result(self) -> bool {
+        matches!(self, Self::Success | Self::Failure)
+    }
+
+    fn color(self, cx: &App) -> Hsla {
+        match self {
+            Self::Info => cx.theme().info,
+            Self::Muted => cx.theme().muted_foreground,
+            Self::Success => results::success_green(),
+            Self::Failure => results::failure_red(),
+        }
+    }
+}
+
+fn badge(text: impl Into<SharedString>, tone: BadgeTone, cx: &App) -> Div {
+    let color = tone.color(cx);
     div()
         .flex_none()
         .px_1p5()
@@ -363,6 +402,7 @@ fn badge(text: impl Into<SharedString>, color: Hsla) -> Div {
         .font_weight(FontWeight::BOLD)
         .bg(color.opacity(0.12))
         .text_color(color)
+        .when(tone.is_result(), |d| d.bg(color).text_color(rgb(0xffffff)))
         .child(text.into())
 }
 
@@ -372,11 +412,35 @@ fn tone(dark: u32, light: u32, cx: &App) -> Hsla {
 
 fn method_badge(method: &str, cx: &App) -> Div {
     let blue = cx.theme().info;
-    badge(method.to_owned(), blue)
+    badge(method.to_owned(), BadgeTone::Info, cx)
         .bg(cx.theme().background.blend(blue.opacity(0.12)))
         .line_height(px(18.))
         .max_w(px(80.))
         .truncate()
+}
+
+fn file_status(index: usize, status: &'static str, tone: BadgeTone, cx: &App) -> Div {
+    line()
+        .w(px(64.))
+        .flex_none()
+        .gap_2()
+        .when(tone.is_result(), |d| {
+            d.child(
+                div()
+                    .id(("file-result-marker", index))
+                    .test_support()
+                    .flex_none()
+                    .w(px(4.))
+                    .h(px(24.))
+                    .rounded_full()
+                    .bg(tone.color(cx)),
+            )
+        })
+        .child(
+            badge(status, tone, cx)
+                .id(("file-status", index))
+                .test_support(),
+        )
 }
 
 fn object_icon(symbol: IconName, cx: &App) -> Div {
@@ -1325,13 +1389,13 @@ fn waterfall(results: &Results, cx: &Cx) -> Div {
     .min_w(px(170.) + min_bar * results::PHASES.len() as f32)
 }
 
-fn outcome_color(report: &serde_json::Value, cx: &App) -> Hsla {
+fn outcome_tone(report: &serde_json::Value) -> BadgeTone {
     if report["cancelled"] == true {
-        cx.theme().muted_foreground
+        BadgeTone::Muted
     } else if report["success"] == true {
-        cx.theme().success
+        BadgeTone::Success
     } else {
-        cx.theme().danger
+        BadgeTone::Failure
     }
 }
 
@@ -1365,53 +1429,69 @@ fn output(tab: &super::Tab, cx: &Cx) -> Div {
             });
     }
     let report = &results.reports[&results.selected];
-    let passed = cx.theme().success;
-    let failed = cx.theme().danger;
-    let call = results.calls().nth(results.call);
-    let mut summary = line().flex_none().flex_wrap().gap_2().text_xs().child(
-        line()
-            .flex_none()
-            .gap_0()
-            .rounded_md()
-            .bg(cx.theme().sidebar)
-            .p_0p5()
-            .children(
-                [
-                    ("result-request", "Request", true),
-                    ("result-response", "Response", false),
-                ]
-                .map(|(id, label, request)| {
-                    tab_button(
-                        button(id, label, cx, move |ui, w, cx| {
-                            let r = &mut ui.tabs[ui.active].results;
-                            r.show_request = request;
-                            r.refresh(w, cx);
-                            Ok(())
-                        })
-                        .disabled(request && call.is_none()),
-                        results.show_request == request,
-                        cx,
-                    )
-                }),
-            ),
-    );
-    let (outcome, color) = if results.selected_entry.is_some() && report["cancelled"] != true {
+    let (outcome, tone) = if results.selected_entry.is_some() && report["cancelled"] != true {
         if results.failed() {
-            ("Failed", failed)
+            ("Failed", BadgeTone::Failure)
         } else {
-            ("Passed", passed)
+            ("Passed", BadgeTone::Success)
         }
     } else {
-        (results::outcome(report), outcome_color(report, cx))
+        (results::outcome(report), outcome_tone(report))
     };
-    summary = summary
-        .child(badge(outcome, color))
-        .child(div().flex_1())
+    let icon_color = if tone.is_result() {
+        rgb(0xffffff).into()
+    } else {
+        cx.theme().muted_foreground
+    };
+    let call = results.calls().nth(results.call);
+    let mut summary = line()
+        .flex_none()
+        .flex_wrap()
+        .gap_2()
+        .text_xs()
+        .when(tone.is_result(), |row| {
+            row.relative().text_color(rgb(0xffffff)).child(
+                div()
+                    .id("result-banner")
+                    .test_support()
+                    .aria_label(outcome)
+                    .absolute()
+                    .inset(-px(4.))
+                    .rounded_md()
+                    .bg(tone.color(cx)),
+            )
+        })
         .child(
-            Icon::new(IconName::Clock)
-                .small()
-                .text_color(cx.theme().muted_foreground),
-        )
+            line()
+                .flex_none()
+                .gap_0()
+                .rounded_md()
+                .bg(cx.theme().sidebar)
+                .p_0p5()
+                .children(
+                    [
+                        ("result-request", "Request", true),
+                        ("result-response", "Response", false),
+                    ]
+                    .map(|(id, label, request)| {
+                        tab_button(
+                            button(id, label, cx, move |ui, w, cx| {
+                                let r = &mut ui.tabs[ui.active].results;
+                                r.show_request = request;
+                                r.refresh(w, cx);
+                                Ok(())
+                            })
+                            .disabled(request && call.is_none()),
+                            results.show_request == request,
+                            cx,
+                        )
+                    }),
+                ),
+        );
+    summary = summary
+        .child(badge(outcome, tone, cx))
+        .child(div().flex_1())
+        .child(Icon::new(IconName::Clock).small().text_color(icon_color))
         .child(if results.selected_entry.is_some() {
             format!("{} ms", results.entries()[0]["time"])
         } else {
@@ -1422,7 +1502,7 @@ fn output(tab: &super::Tab, cx: &Cx) -> Div {
             .child(
                 Icon::new(IconName::ArrowDownToLine)
                     .small()
-                    .text_color(cx.theme().muted_foreground),
+                    .text_color(icon_color),
             )
             .child(if bytes < 1024 {
                 format!("{bytes} B")
@@ -1489,15 +1569,15 @@ fn output(tab: &super::Tab, cx: &Cx) -> Div {
                     ))
                 })
                 .when_some(call["response"]["status"].as_u64(), |row, status| {
-                    let color = match status {
-                        200..=299 => passed,
-                        300..=399 => cx.theme().info,
-                        400..=599 => failed,
-                        _ => cx.theme().muted_foreground,
+                    let tone = match status {
+                        200..=299 => BadgeTone::Success,
+                        300..=399 => BadgeTone::Info,
+                        400..=599 => BadgeTone::Failure,
+                        _ => BadgeTone::Muted,
                     };
                     let label = format!("HTTP {status}");
                     row.child(
-                        badge(label.clone(), color)
+                        badge(label.clone(), tone, cx)
                             .id("call-status")
                             .test_support()
                             .aria_label(label),
@@ -1510,7 +1590,7 @@ fn output(tab: &super::Tab, cx: &Cx) -> Div {
                 )))
                 .when(
                     !results.show_request && call["response"]["body"]["truncated"] == true,
-                    |row| row.child(badge("Truncated", cx.theme().danger)),
+                    |row| row.child(badge("Truncated", BadgeTone::Failure, cx)),
                 ),
         );
     }
@@ -2164,9 +2244,16 @@ impl Workspace {
                     cx.stop_propagation();
                     cx.notify();
                 }))
-                .children(run_mode_buttons("run-sequential", "run-parallel", cx).map(
-                    |(button, mode)| {
-                        button
+                .children(
+                    [
+                        ("run-sequential", "Run sequentially", RunMode::Sequential),
+                        ("run-parallel", "Run in parallel", RunMode::Parallel),
+                    ]
+                    .map(|(id, label, mode)| {
+                        run_button(id, label, cx)
+                            .icon(mode.icon())
+                            .small()
+                            .size(px(26.))
                             .on_mouse_up(
                                 MouseButton::Left,
                                 cx.listener(move |ui, _, w, cx| {
@@ -2176,8 +2263,8 @@ impl Workspace {
                             .on_click(cx.listener(move |ui, _, w, cx| {
                                 ui.choose_folder_run(mode, w, cx);
                             }))
-                    },
-                )),
+                    }),
+                ),
         )
     }
 
@@ -2896,14 +2983,15 @@ impl Workspace {
             .when_some(request.exchange, |d, exchange| {
                 let entry = &results.reports[&file]["entries"][exchange.0];
                 let status = entry["calls"][exchange.1]["response"]["status"].as_u64();
-                let color = if entry["failed"] == true {
-                    cx.theme().danger
+                let tone = if entry["failed"] == true || matches!(status, Some(400..=599)) {
+                    BadgeTone::Failure
                 } else {
-                    cx.theme().success
+                    BadgeTone::Success
                 };
                 d.child(badge(
                     status.map_or_else(|| "No response".to_owned(), |s| s.to_string()),
-                    color,
+                    tone,
+                    cx,
                 ))
                 .cursor_pointer()
                 .hover(|d| d.bg(cx.theme().foreground.opacity(0.08)))
@@ -2931,14 +3019,24 @@ impl Workspace {
                     .flex_none()
                     .flex_wrap()
                     .child(caption("FOLDER RUN", cx))
-                    .child(badge(format!("{done}/{total} files"), cx.theme().info))
+                    .child(badge(format!("{done}/{total} files"), BadgeTone::Info, cx))
                     .child(badge(
                         format!("{} passed", results.passed),
-                        cx.theme().success,
+                        if results.passed == 0 {
+                            BadgeTone::Muted
+                        } else {
+                            BadgeTone::Success
+                        },
+                        cx,
                     ))
                     .child(badge(
                         format!("{} failed", results.failed),
-                        cx.theme().danger,
+                        if results.failed == 0 {
+                            BadgeTone::Muted
+                        } else {
+                            BadgeTone::Failure
+                        },
+                        cx,
                     ))
                     .child(div().flex_1())
                     .child(div().text_xs().child(format!("{} ms", results.duration_ms))),
@@ -2953,8 +3051,8 @@ impl Workspace {
                     .bg(cx.theme().border)
                     .children(
                         [
-                            (results.passed, cx.theme().success),
-                            (results.failed, cx.theme().danger),
+                            (results.passed, results::success_green()),
+                            (results.failed, results::failure_red()),
                         ]
                         .map(|(count, color)| {
                             div()
@@ -2983,21 +3081,21 @@ impl Workspace {
                                 let path = &results.files[i];
                                 let report = results.reports.get(&i);
                                 let muted = cx.theme().muted_foreground;
-                                let (status, color) = if let Some(report) = report {
-                                    (results::outcome(report), outcome_color(report, cx))
+                                let (status, tone) = if let Some(report) = report {
+                                    (results::outcome(report), outcome_tone(report))
                                 } else if let Some(run) = &tab.running
                                     && run.active.contains_key(&i)
                                 {
                                     (
                                         if run.stopping { "Stopping" } else { "Running" },
-                                        cx.theme().info,
+                                        BadgeTone::Info,
                                     )
                                 } else if tab.running.as_ref().is_some_and(|run| !run.stopping) {
-                                    ("Queued", muted)
+                                    ("Queued", BadgeTone::Muted)
                                 } else if tab.running.is_none() && results.reports.is_empty() {
-                                    ("Ready", muted)
+                                    ("Ready", BadgeTone::Muted)
                                 } else {
-                                    ("Skipped", muted)
+                                    ("Skipped", BadgeTone::Muted)
                                 };
                                 let selected = report.is_some()
                                     && results.selected == i
@@ -3013,9 +3111,7 @@ impl Workspace {
                                     .aria_label(format!("{path}: {status}"))
                                     .aria_selected(selected)
                                     .when(selected, |d| d.bg(cx.theme().ring.opacity(0.14)))
-                                    .child(
-                                        line().w(px(64.)).flex_none().child(badge(status, color)),
-                                    )
+                                    .child(file_status(i, status, tone, cx))
                                     .child(div().flex_1().truncate().child(path.clone()))
                                     .when_some(report, |d, report| {
                                         d.child(
@@ -3226,17 +3322,8 @@ impl Workspace {
                 tools = tools.child(format!("Environment: {env}"));
             }
             if matches!(tab.document, Document::Runner) {
-                tools = tools.children(
-                    run_mode_buttons("runner-sequential", "runner-parallel", cx).map(
-                        |(button, mode)| {
-                            button
-                                .disabled(running || self.quitting)
-                                .on_click(cx.listener(move |ui, _, w, cx| {
-                                    ui.perform(w, cx, |ui, w, cx| ui.run_with_mode(mode, w, cx));
-                                }))
-                        },
-                    ),
-                );
+                tools = tools
+                    .child(runner_mode_switch(tab.run_mode, cx).disabled(running || self.quitting));
             }
             tools = tools.child(
                 button(
@@ -3312,8 +3399,8 @@ impl Workspace {
                     .flex_none()
                     .px_3()
                     .py_1()
-                    .bg(cx.theme().danger.opacity(0.08))
-                    .text_color(cx.theme().danger)
+                    .bg(results::failure_red())
+                    .text_color(rgb(0xffffff))
                     .child(Icon::new(IconName::CircleAlert).small())
                     .child(
                         div()
@@ -3398,7 +3485,8 @@ impl Workspace {
                             )
                             .child(badge(
                                 format!("{} secrets", rows.iter().filter(|r| r.secret).count()),
-                                cx.theme().info,
+                                BadgeTone::Info,
+                                cx,
                             )),
                     )
                     .child(pair_table(rows, Some(filter), None, None, cx));
@@ -4252,8 +4340,7 @@ impl Render for Workspace {
                     .px_3()
                     .py_1()
                     .when(self.error.is_some(), |d| {
-                        d.bg(cx.theme().danger.opacity(0.12))
-                            .text_color(cx.theme().danger)
+                        d.bg(results::failure_red()).text_color(rgb(0xffffff))
                     })
                     .child(
                         Icon::new(if self.error.is_some() {

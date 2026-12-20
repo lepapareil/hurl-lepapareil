@@ -1,8 +1,9 @@
 use base64::Engine;
 use chrono::DateTime;
+use gpui_kit::component::input::TextDecoration;
 use gpui_kit::component::text::TextViewState;
 use gpui_kit::component::tree::{TreeItem, TreeState};
-use gpui_kit::{App, AppContext, Entity, Image, ImageFormat, Window};
+use gpui_kit::{App, AppContext, Entity, HighlightStyle, Hsla, Image, ImageFormat, Window, rgb};
 use html5ever::{parse_document, serialize, tendril::TendrilSink};
 use markup5ever_rcdom::{NodeData, RcDom, SerializableHandle};
 use serde_json::Value;
@@ -38,6 +39,14 @@ pub const PANES: [(Pane, &str); 7] = [
     (Pane::Console, "Console"),
 ];
 const MAX_FOLDER_PAYLOAD: usize = 256 * 1024 * 1024;
+
+pub fn failure_red() -> Hsla {
+    rgb(0x8e2943).into()
+}
+
+pub fn success_green() -> Hsla {
+    rgb(0x145942).into()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AssertionTarget {
@@ -590,6 +599,7 @@ impl Results {
             Pane::Tests => {
                 let mut output = String::new();
                 let mut lines = Vec::new();
+                let mut statuses = Vec::new();
                 let mut start = 0;
                 let mut line = 0;
                 if report["cancelled"] == true {
@@ -607,11 +617,19 @@ impl Results {
                         line += output[start..].matches('\n').count();
                         start = output.len();
                         lines.push(line);
-                        let status = if check["success"] == true {
-                            "PASS"
+                        let (status, background) = if check["success"] == true {
+                            ("PASS", success_green())
                         } else {
-                            "FAIL"
+                            ("FAIL", failure_red())
                         };
+                        statuses.push(TextDecoration::new(
+                            start..start + status.len(),
+                            HighlightStyle {
+                                color: Some(rgb(0xffffff).into()),
+                                background_color: Some(background),
+                                ..Default::default()
+                            },
+                        ));
                         writeln!(
                             output,
                             "{status}  {}  {} {}",
@@ -632,7 +650,14 @@ impl Results {
                     output.push_str(text(&report["errors"]));
                 }
                 self.test_lines = lines.into();
-                (output, "text")
+                let editor = code(output, "text", window, cx);
+                if !statuses.is_empty() {
+                    editor.update(cx, |state, cx| {
+                        state.create_decorations_collection(statuses, cx)
+                    });
+                }
+                self.output = Some(editor);
+                return;
             }
             Pane::Console => {
                 let trace = text(&report["stderr"]);

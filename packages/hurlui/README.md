@@ -144,16 +144,20 @@ Windows. Ce contrôle ne teste pas le pilote graphique.
    numérotée) et **Run in parallel** (flèches divergentes). Glisser vers
    une icône puis relâcher, ou relâcher et cliquer sur le mode voulu.
    `Échap` ou un clic extérieur ferme le menu sans lancer d'exécution.
-   Dans l'onglet du runner, les deux mêmes icônes sont accessibles directement
-   à côté de **Run**. Un clic lance le dossier dans le mode choisi, avec le
-   filtre en cours. **Run** conserve le mode séquentiel par défaut.
+   Dans le runner, le sélecteur à côté de **Run** indique en rose le mode
+   choisi dans l'arborescence (séquentiel par défaut). Chaque onglet garde
+   son propre choix. Changer de mode ne lance rien et conserve les résultats
+   affichés. Cliquer sur **Run** ou utiliser `Ctrl+Entrée` pour exécuter le
+   dossier dans le mode sélectionné avec le filtre en cours.
    Le mode parallèle utilise `--jobs` du dossier, hérité des dossiers parents
    et des préférences, sinon le nombre de processeurs disponibles. Les requêtes
    d'un même fichier restent ordonnées. Les résultats conservent l'ordre
    des fichiers, même si leurs réponses arrivent dans le désordre.
    Plusieurs onglets peuvent s'exécuter en parallèle. Le bouton animé et
    l'horloge bleus indiquent une exécution en
-   cours. Les résultats sont verts en cas de réussite et rouges en cas d'échec.
+   cours. Les badges et le bandeau de réponse affichent le résultat en blanc
+   sur fond vert bouteille (**Passed**) ou bordeaux (**Failed**). Dans le runner,
+   un trait de la même couleur précède le badge de chaque fichier terminé.
    **Stop**, à côté de
    **Run** ou **Send**, annule tous les fichiers en cours et en attente
    de l'onglet actif uniquement. Pour modifier le fichier sur disque,

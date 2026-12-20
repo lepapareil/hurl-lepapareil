@@ -2897,6 +2897,9 @@ fn folder_run_uses_filtered_files_regardless_of_view_and_keeps_chained_requests(
     let (handle, ui) = mount(dir.path(), cx);
     cx.update_window(handle.into(), |_, w, cx| {
         w.click(("file", 0usize), cx);
+        assert_eq!(w.find("runner-sequential").selected(), Some(true));
+        w.click("runner-parallel", cx);
+        assert!(!ui.read(cx).has_runs());
         w.click("filter", cx);
         w.input("^USERS$", cx);
     })
@@ -2946,6 +2949,7 @@ fn folder_run_uses_filtered_files_regardless_of_view_and_keeps_chained_requests(
     cx.update_window(handle.into(), |_, w, cx| {
         w.hover(("file", 0usize), cx);
         w.click(("runner", 0usize), cx);
+        assert_eq!(w.find("runner-sequential").selected(), Some(true));
         assert_eq!(ui.read(cx).tabs[0].results.files, ["users/list.hurl"]);
         w.click("filter", cx);
         w.press("secondary-a", cx);
@@ -3024,6 +3028,8 @@ fn hold_folder_run_chooses_mode_without_starting_the_default(cx: &mut TestAppCon
                 let tab = &ui.read(cx).tabs[0];
                 assert_eq!(tab.results.files.len(), 3);
                 let count = if action == "run-parallel" { 2 } else { 1 };
+                assert_eq!(w.find("runner-parallel").selected(), Some(count == 2));
+                assert_eq!(w.find("runner-sequential").selected(), Some(count == 1));
                 assert_eq!(tab.running.as_ref().unwrap().active.len(), count);
                 for i in 0..3usize {
                     let status = if i < count { "Running" } else { "Queued" };
@@ -3053,7 +3059,12 @@ fn hold_folder_run_chooses_mode_without_starting_the_default(cx: &mut TestAppCon
     }
     for (action, count) in [("runner-parallel", 2), ("runner-sequential", 1)] {
         cx.update_window(handle.into(), |_, w, cx| {
+            let reports = ui.read(cx).tabs[0].results.reports.len();
             w.click(action, cx);
+            assert_eq!(w.find(action).selected(), Some(true));
+            assert!(!ui.read(cx).has_runs());
+            assert_eq!(ui.read(cx).tabs[0].results.reports.len(), reports);
+            w.click("run", cx);
             let tab = &ui.read(cx).tabs[0];
             assert_eq!(tab.running.as_ref().unwrap().active.len(), count);
             assert_eq!(tab.results.files.len(), 3);
@@ -3235,6 +3246,8 @@ fn run_hovered_folder_and_inspect_all_files(cx: &mut TestAppContext) {
             w.find(("folder-file", 1usize)).label(),
             Some("list.hurl: Queued")
         );
+        assert!(w.try_find(("file-result-marker", 0usize)).is_none());
+        assert!(w.try_find(("file-result-marker", 1usize)).is_none());
     })
     .unwrap();
     cx.run_until_parked();
@@ -3252,6 +3265,12 @@ fn run_hovered_folder_and_inspect_all_files(cx: &mut TestAppContext) {
             w.find(("folder-file", 1usize)).label(),
             Some("list.hurl: Passed")
         );
+        for i in 0..2usize {
+            let marker = w.find(("file-result-marker", i));
+            assert!(marker.visible());
+            assert!(marker.bounds().right() < w.find(("file-status", i)).bounds().left());
+        }
+        assert_eq!(w.find("result-banner").label(), Some("Failed"));
         assert_eq!(w.find(("response", 1usize)).selected(), Some(true));
         w.click(("response", 6usize), cx);
         let trace = ui.read(cx).tabs[0]
@@ -3296,6 +3315,7 @@ fn run_hovered_folder_and_inspect_all_files(cx: &mut TestAppContext) {
         assert_eq!(ui.read(cx).tabs.len(), 2);
         w.click("close", cx);
         w.click(("folder-method", 1usize), cx);
+        assert_eq!(w.find("result-banner").label(), Some("Passed"));
         assert_eq!(w.find(("response", 4usize)).selected(), Some(true));
         for (pane, expected) in [
             (2usize, "/create"),
@@ -3313,6 +3333,7 @@ fn run_hovered_folder_and_inspect_all_files(cx: &mut TestAppContext) {
             assert!(text.contains(expected) && !text.contains("FAIL"), "{text}");
         }
         w.click(("folder-method", 2usize), cx);
+        assert_eq!(w.find("result-banner").label(), Some("Failed"));
         assert_eq!(w.find(("response", 4usize)).selected(), Some(true));
         let text = ui.read(cx).tabs[0]
             .results
@@ -3396,6 +3417,9 @@ fn run_hovered_folder_and_inspect_all_files(cx: &mut TestAppContext) {
             w.find(("folder-file", 1usize)).label(),
             Some("list.hurl: Skipped")
         );
+        assert!(w.try_find("result-banner").is_none());
+        assert!(w.try_find(("file-result-marker", 0usize)).is_none());
+        assert!(w.try_find(("file-result-marker", 1usize)).is_none());
     })
     .unwrap();
 }
