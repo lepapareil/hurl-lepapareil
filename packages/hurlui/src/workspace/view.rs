@@ -15,10 +15,11 @@ use gpui_kit::component::button::{
     Button, ButtonCustomVariant, ButtonGroup, ButtonVariant, ButtonVariants,
 };
 use gpui_kit::component::command::{Command, CommandItem, CommandState};
-use gpui_kit::component::dialog::DialogEntrance;
+use gpui_kit::component::dialog::{Cancel, Confirm, DialogEntrance, DialogFooter};
 use gpui_kit::component::input::{
     Editor, GutterColumn, Input, InputHitArea, Redo, Textarea, TextareaState, Undo,
 };
+use gpui_kit::component::label::Label;
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
@@ -95,7 +96,7 @@ fn tab_navigation(active: usize, count: usize, cx: &Cx) -> Div {
             Ok(())
         })
         .xsmall()
-        .disabled(target.is_none())
+        .disable_if(target.is_none())
     };
     line()
         .flex_none()
@@ -142,12 +143,60 @@ fn column() -> Div {
     div().flex().flex_col().min_h_0().min_w_0().gap_2()
 }
 
+fn clickable(id: impl Into<ElementId>) -> Button {
+    Button::new(id).cursor_pointer()
+}
+
+trait ButtonState {
+    fn disable_if(self, disabled: bool) -> Self;
+}
+
+impl ButtonState for Button {
+    fn disable_if(self, disabled: bool) -> Self {
+        self.when(disabled, |b| b.disabled(true).cursor_default())
+    }
+}
+
+fn dialog_footer(
+    label: &'static str,
+    cancel: bool,
+    variant: ButtonVariant,
+    cx: &App,
+) -> DialogFooter {
+    // Dispatch inside this dialog even if a picker or the editor still has focus.
+    let anchor = cx.focus_handle();
+    DialogFooter::new()
+        .child(div().absolute().size_0().track_focus(&anchor))
+        .when(cancel, |footer| {
+            let anchor = anchor.clone();
+            footer.child(
+                clickable("cancel")
+                    .label("Cancel")
+                    .on_click(move |_, w, cx| {
+                        anchor.dispatch_action(&Cancel, w, cx);
+                    }),
+            )
+        })
+        .child(
+            clickable("ok")
+                .label(label)
+                .with_variant(variant)
+                .on_click(move |_, w, cx| {
+                    anchor.dispatch_action(&Confirm { secondary: false }, w, cx);
+                }),
+        )
+}
+
+pub(super) fn confirm_footer(label: &'static str, cx: &App) -> DialogFooter {
+    dialog_footer(label, true, ButtonVariant::Primary, cx)
+}
+
 fn action(
     id: impl Into<ElementId>,
     cx: &Cx,
     f: impl Fn(&mut Workspace, &mut Window, &mut Cx) -> Outcome + 'static,
 ) -> Button {
-    Button::new(id)
+    clickable(id)
         .small()
         .on_click(cx.listener(move |ui, _, window, cx| {
             ui.perform(window, cx, &f);
@@ -188,7 +237,7 @@ fn tool(
 }
 
 fn run_button(id: impl Into<ElementId>, label: &'static str, cx: &App) -> Button {
-    Button::new(id)
+    clickable(id)
         .icon(IconName::Play)
         .tooltip(label)
         .accessibility_label(label)
@@ -211,7 +260,7 @@ impl RunMode {
     }
 }
 
-fn runner_mode_switch(selected: RunMode, cx: &Cx) -> ButtonGroup {
+fn runner_mode_switch(selected: RunMode, disabled: bool, cx: &Cx) -> ButtonGroup {
     ButtonGroup::new("runner-mode").children(
         [
             ("runner-sequential", "Sequential mode", RunMode::Sequential),
@@ -219,6 +268,7 @@ fn runner_mode_switch(selected: RunMode, cx: &Cx) -> ButtonGroup {
         ]
         .map(|(id, label, mode)| {
             mode_button(id, mode == selected, cx)
+                .disable_if(disabled)
                 .icon(mode.icon())
                 .tooltip(label)
                 .accessibility_label(label)
@@ -231,7 +281,7 @@ fn runner_mode_switch(selected: RunMode, cx: &Cx) -> ButtonGroup {
 }
 
 fn mode_button(id: impl Into<ElementId>, selected: bool, cx: &Cx) -> Button {
-    Button::new(id)
+    clickable(id)
         .selected(selected)
         .aria_selected(selected)
         .when(selected, |b| b.bg(cx.theme().ring.opacity(0.14)))
@@ -317,7 +367,7 @@ fn gutter_actions(
                     ),
                     GutterAction::Assertion => (
                         "test-row",
-                        Button::new(("go-to-assert", line))
+                        clickable(("go-to-assert", line))
                             .custom(
                                 ButtonCustomVariant::new(cx)
                                     .hover(cx.theme().ring)
@@ -505,13 +555,32 @@ fn object_icon(symbol: IconName, cx: &App) -> Div {
     )
 }
 
+fn menu_item(label: impl Into<SharedString>, check_column: bool) -> PopupMenuItem {
+    let label = label.into();
+    let text = label.clone();
+    PopupMenuItem::element(move |_, _| {
+        // Include the menu's padding and optional check mark in the hover area.
+        div()
+            .flex_1()
+            .flex()
+            .items_center()
+            .self_stretch()
+            .mx_neg_2()
+            .px_2()
+            .when(check_column, |d| d.ml_neg_6().pl_6())
+            .cursor_pointer()
+            .child(div().truncate().child(text.clone()))
+    })
+    .accessibility_label(label)
+}
+
 fn picker(
     field: editor::Field,
     id: impl Into<ElementId>,
     label: &'static str,
     choices: impl Fn(&App) -> Vec<String> + 'static,
 ) -> impl IntoElement {
-    Button::new(id)
+    clickable(id)
         .icon(IconName::ChevronDown)
         .accessibility_label(label)
         .tooltip(label)
@@ -520,11 +589,13 @@ fn picker(
         .dropdown_menu(move |mut menu, _, cx| {
             menu = menu.scrollable(true);
             let current = field.read(cx).value();
-            for choice in choices(cx) {
+            let choices = choices(cx);
+            let check_column = choices.iter().any(|choice| choice == current.as_ref());
+            for choice in choices {
                 let field = field.clone();
                 let selected = current.as_ref() == choice;
                 menu = menu.item(
-                    PopupMenuItem::new(choice.clone())
+                    menu_item(choice.clone(), check_column)
                         .checked(selected)
                         .on_click(move |_, w, cx| {
                             if !selected {
@@ -1542,7 +1613,7 @@ fn output(ui: &Workspace, tab: &super::Tab, cx: &Cx) -> Div {
                                 r.refresh(w, cx);
                                 Ok(())
                             })
-                            .disabled(request && call.is_none()),
+                            .disable_if(request && call.is_none()),
                             results.show_request == request,
                             cx,
                         )
@@ -1604,7 +1675,7 @@ fn output(ui: &Workspace, tab: &super::Tab, cx: &Cx) -> Div {
                     }
                     Ok(())
                 })
-                .disabled(results.reports.len() < 2),
+                .disable_if(results.reports.len() < 2),
             );
         }
         panel = panel.child(files);
@@ -1692,7 +1763,7 @@ fn output(ui: &Workspace, tab: &super::Tab, cx: &Cx) -> Div {
                     Ok(())
                 })
                 .ghost()
-                .disabled(call.is_none() && !matches!(pane, Pane::Tests | Pane::Console)),
+                .disable_if(call.is_none() && !matches!(pane, Pane::Tests | Pane::Console)),
                 results.pane == pane,
                 cx,
             )
@@ -1772,6 +1843,7 @@ fn output(ui: &Workspace, tab: &super::Tab, cx: &Cx) -> Div {
                         tree(state, |i, entry, _, _, cx| {
                             let item = entry.item();
                             ListItem::new(("json-node", i))
+                                .cursor_pointer()
                                 .h(px(26.))
                                 .accessibility_label(item.label.clone())
                                 .child(
@@ -1811,13 +1883,12 @@ fn output(ui: &Workspace, tab: &super::Tab, cx: &Cx) -> Div {
                                     format!("jsonpath {:?}", path.as_ref()),
                                 ),
                             ] {
-                                menu = menu.item(PopupMenuItem::new(label).on_click(
-                                    move |_, _, cx| {
+                                menu =
+                                    menu.item(menu_item(label, false).on_click(move |_, _, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             text.clone(),
                                         ));
-                                    },
-                                ));
+                                    }));
                             }
                             menu
                         }),
@@ -1992,7 +2063,7 @@ impl Workspace {
                 }
             }))
             .trigger(
-                Button::new("raw-help")
+                clickable("raw-help")
                     .label("?")
                     .accessibility_label("Hurl help")
                     .xsmall()
@@ -2138,8 +2209,7 @@ impl Workspace {
                             d.child(div().text_sm().text_color(cx.theme().danger).child(message))
                         }),
                 )
-                .show_cancel(true)
-                .ok_text("Create")
+                .footer(confirm_footer("Create", cx))
                 .on_ok(move |_, w, cx| {
                     let name = name.read(cx).value();
                     let method = method.as_ref().map(|m| m.read(cx).value());
@@ -2197,8 +2267,7 @@ impl Workspace {
                             )
                         }),
                 )
-                .show_cancel(true)
-                .ok_text("Import")
+                .footer(confirm_footer("Import", cx))
                 .on_ok(move |_, w, cx| {
                     let command = input.read(cx).value();
                     let result = workspace.update(cx, |ui, cx| {
@@ -2285,12 +2354,10 @@ impl Workspace {
                 .when_some(error.read(cx).clone(), |dialog, message| {
                     dialog.child(div().text_sm().text_color(cx.theme().danger).child(message))
                 })
-                .show_cancel(true)
-                .ok_text(if closing { "Close folder" } else { "Delete" })
-                .ok_variant(if closing {
-                    ButtonVariant::Primary
+                .footer(if closing {
+                    confirm_footer("Close folder", cx)
                 } else {
-                    ButtonVariant::Danger
+                    dialog_footer("Delete", true, ButtonVariant::Danger, cx)
                 })
                 .on_ok(move |_, w, cx| {
                     let result = workspace.update(cx, |ui, cx| {
@@ -2679,7 +2746,7 @@ impl Workspace {
                     .child(caption("FOLDERS", cx))
                     .child(div().flex_1())
                     .child(
-                        Button::new("tree-view")
+                        clickable("tree-view")
                             .small()
                             .ghost()
                             .icon(IconName::Eye)
@@ -2691,7 +2758,12 @@ impl Workspace {
                                 let requests = files && settings.show_requests;
                                 let file_view = workspace.clone();
                                 let request_view = workspace.clone();
-                                menu.item(PopupMenuItem::new("Show files").checked(files).on_click(
+                                let request_item = if files {
+                                    menu_item("Show requests", true)
+                                } else {
+                                    PopupMenuItem::new("Show requests").disabled(true)
+                                };
+                                menu.item(menu_item("Show files", files).checked(files).on_click(
                                     move |_, w, cx| {
                                         file_view.update(cx, |ui, cx| {
                                             ui.settings.hide_files = !ui.settings.hide_files;
@@ -2704,16 +2776,13 @@ impl Workspace {
                                     },
                                 ))
                                 .item(
-                                    PopupMenuItem::new("Show requests")
-                                        .checked(requests)
-                                        .disabled(!files)
-                                        .on_click(move |_, _, cx| {
-                                            request_view.update(cx, |ui, cx| {
-                                                ui.settings.show_requests = !requests;
-                                                ui.persist();
-                                                ui.refresh_rows(cx);
-                                            });
-                                        }),
+                                    request_item.checked(requests).on_click(move |_, _, cx| {
+                                        request_view.update(cx, |ui, cx| {
+                                            ui.settings.show_requests = !requests;
+                                            ui.persist();
+                                            ui.refresh_rows(cx);
+                                        });
+                                    }),
                                 )
                             }),
                     )
@@ -2887,12 +2956,12 @@ impl Workspace {
                                             IconName::ChevronRight
                                         };
                                         d.child(
-                                            Button::new(("expand", i))
+                                            clickable(("expand", i))
                                                 .ghost()
                                                 .xsmall()
                                                 .w(TREE_INDENT)
                                                 .icon(chevron)
-                                                .disabled(filtering)
+                                                .disable_if(filtering)
                                                 .accessibility_label(if open {
                                                     "Collapse"
                                                 } else {
@@ -3360,7 +3429,7 @@ impl Workspace {
                         Ok(())
                     },
                 )
-                .disabled(
+                .disable_if(
                     tab.assist
                         .as_ref()
                         .is_some_and(|a| a.error.is_some() || a.changed.get()),
@@ -3374,7 +3443,7 @@ impl Workspace {
             ] {
                 tools = tools.child(
                     tool(id, icon, label, cx, move |ui, w, cx| ui.step(redo, w, cx))
-                        .disabled(!self.can_step(tab, redo)),
+                        .disable_if(!self.can_step(tab, redo)),
                 );
             }
         }
@@ -3397,8 +3466,11 @@ impl Workspace {
         }
         if runnable {
             if matches!(tab.document, Document::Runner) {
-                tools = tools
-                    .child(runner_mode_switch(tab.run_mode, cx).disabled(running || self.quitting));
+                tools = tools.child(runner_mode_switch(
+                    tab.run_mode,
+                    running || self.quitting,
+                    cx,
+                ));
             }
             tools = tools.child(
                 button(
@@ -3415,8 +3487,8 @@ impl Workspace {
                 .with_size(gpui_kit::component::Size::Medium)
                 .loading(running)
                 .primary()
-                .when(running, |b| b.info())
-                .disabled(self.quitting),
+                .when(running, |b| b.info().cursor_default())
+                .disable_if(self.quitting),
             );
             if let Some(run) = &tab.running {
                 tools = tools.child(
@@ -3427,7 +3499,7 @@ impl Workspace {
                     .icon(IconName::Square)
                     .with_size(gpui_kit::component::Size::Medium)
                     .danger()
-                    .disabled(run.stopping),
+                    .disable_if(run.stopping),
                 );
             }
         }
@@ -3886,11 +3958,34 @@ impl Workspace {
             }
         }
         let commands = std::rc::Rc::new(commands);
-        w.open_dialog(cx, move |dialog, _, _| {
+        w.open_dialog(cx, move |dialog, _, cx| {
             let focus = focus.clone();
-            let items = commands
-                .iter()
-                .map(|(label, icon, _)| CommandItem::new().label(*label).icon(*icon));
+            let query = state.read(cx).query(cx);
+            let selected = state.read(cx).selected_index().map_or(0, |ix| ix.row);
+            let items = commands.iter().enumerate().map(|(i, &(label, icon, _))| {
+                let query = query.clone();
+                CommandItem::new().label(label).child(move |w, cx| {
+                    let color = if i == selected {
+                        cx.theme().accent_foreground
+                    } else {
+                        cx.theme().muted_foreground
+                    };
+                    line()
+                        .flex_1()
+                        .gap_2()
+                        .mx_neg_2()
+                        .my_neg_1p5()
+                        .px_2()
+                        .py_1p5()
+                        .cursor_pointer()
+                        .child(Icon::new(icon).size_4().text_color(color))
+                        .child(
+                            Label::new(label)
+                                .line_height(w.text_style().line_height)
+                                .highlights(query.trim()),
+                        )
+                })
+            });
             let commands = commands.clone();
             dialog
                 .entrance(DialogEntrance::Fade)
@@ -3902,7 +3997,8 @@ impl Workspace {
                         .aria_label("Command palette")
                         .items(items)
                         .max_h(px(294.))
-                        .highlight_matches(true)
+                        .on_query(|_, w, _| w.refresh())
+                        .on_select(|_, w, _| w.refresh())
                         .on_confirm(move |index, w, cx| {
                             w.close_dialog(cx);
                             focus.dispatch_action(commands[index.row].2.as_ref(), w, cx);
@@ -3976,7 +4072,7 @@ impl Workspace {
                                 }),
                         ),
                 )
-                .ok_text("Close")
+                .footer(dialog_footer("Close", false, ButtonVariant::Primary, cx))
         });
     }
 
@@ -4172,7 +4268,7 @@ impl Render for Workspace {
                 ("Maximize", IconName::WindowMaximize)
             };
             let control = |id, icon, label: &'static str| {
-                Button::new(id)
+                clickable(id)
                     .ghost()
                     .icon(icon)
                     .accessibility_label(label)
@@ -4401,6 +4497,7 @@ impl Render for Workspace {
                                     .id(("tab-strip", i))
                                     .test_support()
                                     .relative()
+                                    .cursor_pointer()
                                     .on_drag(
                                         DragTab(tab.dirty.clone()),
                                         move |source, offset, _, cx| {

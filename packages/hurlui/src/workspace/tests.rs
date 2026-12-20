@@ -140,6 +140,70 @@ fn advance(cx: &mut TestAppContext, millis: u64) {
 }
 
 #[gpui_kit::test]
+fn hover_cursor_distinguishes_actions_from_disabled_buttons_and_text(cx: &mut TestAppContext) {
+    use CursorStyle::{Arrow, IBeam, PointingHand, ResizeColumn};
+    use gpui_kit::{CursorStyle, ElementId};
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("test.hurl"), "GET https://example.org\n").unwrap();
+    let mut settings = Settings::default();
+    settings
+        .collections
+        .push(dir.path().to_str().unwrap().into());
+    settings.save(dir.path()).unwrap();
+    let (handle, _) = mount(dir.path(), cx);
+    let hover = |id: ElementId, expected: CursorStyle, cx: &mut TestAppContext| {
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.hover(id.clone(), cx);
+            w.render_frame(cx);
+        })
+        .unwrap();
+        cx.read(|app| {
+            assert_eq!(
+                app.debug_state()["windows"][0]["cursor_style"],
+                serde_json::json!(expected),
+                "{id:?}"
+            );
+        });
+    };
+    hover("filter".into(), IBeam, cx);
+    hover("fit-workspace".into(), ResizeColumn, cx);
+    hover("tree-view".into(), PointingHand, cx);
+    cx.update_window(handle.into(), |_, w, cx| w.click("tree-view", cx))
+        .unwrap();
+    advance(cx, 350);
+    hover(0usize.into(), PointingHand, cx);
+    cx.update_window(handle.into(), |_, w, cx| w.press("escape", cx))
+        .unwrap();
+    advance(cx, 350);
+    hover(("file", 1usize).into(), PointingHand, cx);
+    cx.update_window(handle.into(), |_, w, cx| w.click(("file", 1usize), cx))
+        .unwrap();
+    cx.run_until_parked();
+    hover(("tab", 0usize).into(), PointingHand, cx);
+    hover("run".into(), PointingHand, cx);
+    hover("undo".into(), Arrow, cx);
+    hover("manage-variables".into(), PointingHand, cx);
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.click("manage-variables", cx);
+        w.click("new-variables", cx);
+    })
+    .unwrap();
+    advance(cx, 350);
+    hover("variable-name".into(), IBeam, cx);
+    hover("global-variables".into(), PointingHand, cx);
+    hover("cancel".into(), PointingHand, cx);
+    hover("ok".into(), PointingHand, cx);
+    cx.update_window(handle.into(), |_, w, cx| w.click("cancel", cx))
+        .unwrap();
+    advance(cx, 350);
+    cx.update_window(handle.into(), |_, w, cx| w.click("commands", cx))
+        .unwrap();
+    advance(cx, 350);
+    hover(gpui_kit::base::IndexPath::new(0).into(), PointingHand, cx);
+}
+
+#[gpui_kit::test]
 fn undo_each_keystroke_across_lines_before_and_after_autosave(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("typing.hurl");
