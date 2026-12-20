@@ -21,7 +21,7 @@ pub struct Settings {
     /// Absolute file path -> private folder, or None for a global file.
     pub variable_files: BTreeMap<String, Option<String>>,
     pub hidden_variable_files: HashSet<String>,
-    pub selected_variables: HashMap<String, Vec<String>>,
+    pub selected_variables: Vec<String>,
     pub expanded: HashMap<String, bool>,
     pub hide_files: bool,
     pub show_requests: bool,
@@ -95,12 +95,25 @@ impl Settings {
     }
 
     pub fn load(config: &Path) -> Result<Self, String> {
-        let state = hurlui_core::store::load_state(config)?;
+        let mut state = hurlui_core::store::load_state(config)?;
         if state.is_null() {
             return Ok(Self::default());
         }
+        // Older sessions kept a separate ordered selection for each open root.
+        let mut by_root: HashMap<String, Vec<String>> = if state["selectedVariables"].is_object() {
+            let legacy = std::mem::replace(&mut state["selectedVariables"], Value::Array(vec![]));
+            serde_json::from_value(legacy)
+                .map_err(|e| format!("Invalid variable selection: {e}"))?
+        } else {
+            HashMap::new()
+        };
         let mut settings: Self = serde_json::from_value(state.clone())
             .map_err(|e| format!("Invalid Hurl UI settings: {e}"))?;
+        for (path, scope) in &mut settings.variable_files {
+            if scope.is_some() {
+                *scope = Some(variable_directory(path)?);
+            }
+        }
         if settings.prefs.theme != "dark" {
             settings.prefs.theme = "light".into();
         }
@@ -119,10 +132,16 @@ impl Settings {
                 if let Some(name) = value.as_str().filter(|name| !name.is_empty()) {
                     hurlui_core::collection::check_name(name)?;
                     let file = hurlui_core::collection::environment_file(root, name);
-                    settings
-                        .selected_variables
+                    by_root
                         .entry(root.clone())
                         .or_insert_with(|| vec![file.to_string_lossy().into_owned()]);
+                }
+            }
+        }
+        for root in &settings.collections {
+            for path in by_root.remove(root).into_iter().flatten() {
+                if !settings.selected_variables.contains(&path) {
+                    settings.selected_variables.push(path);
                 }
             }
         }
@@ -206,26 +225,23 @@ impl Settings {
         if self.hidden_variable_files.contains(file) {
             return false;
         }
-        match self.variable_files.get(file) {
-            Some(None) => true,
-            Some(Some(scope)) => Path::new(target).starts_with(scope),
-            None => Path::new(file).parent().is_some_and(|dir| {
-                let scope = if dir.ends_with(hurlui_core::collection::LEGACY_ENVIRONMENTS_DIR)
-                    && let Some(parent) = dir.parent()
-                    && self
+        if matches!(self.variable_files.get(file), Some(None)) {
+            return true;
+        }
+        Path::new(file).parent().is_some_and(|dir| {
+            let discovered = if dir.ends_with(hurlui_core::collection::LEGACY_ENVIRONMENTS_DIR) {
+                dir.parent().unwrap_or(dir)
+            } else {
+                dir
+            };
+            Path::new(target).starts_with(dir)
+                && (self.variable_files.contains_key(file)
+                    || discovered == Path::new(root)
+                    || self
                         .collections
                         .iter()
-                        .any(|path| Path::new(path) == parent)
-                {
-                    parent
-                } else {
-                    dir
-                };
-                (scope == Path::new(root)
-                    || self.collections.iter().any(|path| Path::new(path) == scope))
-                    && Path::new(target).starts_with(scope)
-            }),
-        }
+                        .any(|path| Path::new(path) == discovered))
+        })
     }
 
     pub fn active_variables<'a>(
@@ -234,9 +250,7 @@ impl Settings {
         target: &'a str,
     ) -> impl Iterator<Item = &'a String> {
         self.selected_variables
-            .get(root)
-            .into_iter()
-            .flatten()
+            .iter()
             .filter(move |file| self.variable_available(root, target, file))
     }
 
@@ -260,6 +274,14 @@ impl Settings {
             ..Default::default()
         }
     }
+}
+
+pub fn variable_directory(path: &str) -> Result<String, String> {
+    Path::new(path)
+        .parent()
+        .filter(|p| p.is_absolute())
+        .map(|p| p.display().to_string())
+        .ok_or_else(|| format!("Invalid variable file path: {path}"))
 }
 
 fn merge(values: &mut Options, more: &Options) {
@@ -312,16 +334,27 @@ pub fn update_options(folder: &mut Collection, path: &str, values: Options) {
     }
 }
 
-pub fn files(nodes: &[Node], under: &Path, visit: &mut impl FnMut(&str, &[EntrySummary])) {
-    for node in nodes {
-        match node {
-            Node::Folder { children, .. } => files(children, under, visit),
-            Node::File { path, entries, .. } if Path::new(path).starts_with(under) => {
-                visit(path, entries);
-            }
-            _ => {}
+pub fn any_file(
+    nodes: &[Node],
+    under: &Path,
+    matches: &mut impl FnMut(&str, &[EntrySummary]) -> bool,
+) -> bool {
+    nodes.iter().any(|node| match node {
+        Node::Folder { path, children, .. } => {
+            (under.starts_with(path) || Path::new(path).starts_with(under))
+                && any_file(children, under, matches)
         }
-    }
+        Node::File { path, entries, .. } => {
+            Path::new(path).starts_with(under) && matches(path, entries)
+        }
+    })
+}
+
+pub fn files(nodes: &[Node], under: &Path, visit: &mut impl FnMut(&str, &[EntrySummary])) {
+    any_file(nodes, under, &mut |path, entries| {
+        visit(path, entries);
+        false
+    });
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -541,11 +574,9 @@ mod tests {
         let mut settings = Settings::default();
         settings
             .variable_files
-            .insert(path("private.env"), Some(path("api")));
+            .insert(path("api/private.env"), Some(path("api")));
         settings.variable_files.insert(path("global.env"), None);
-        settings
-            .selected_variables
-            .insert(root.into(), vec![path("global.env"), path("private.env")]);
+        settings.selected_variables = vec![path("global.env"), path("api/private.env")];
         let files = |target: &str| {
             settings
                 .request(&folder, &path(target), None)
@@ -553,12 +584,42 @@ mod tests {
         };
         assert_eq!(
             files("api/sub/get.hurl"),
-            [path("global.env"), path("private.env")]
+            [path("global.env"), path("api/private.env")]
         );
         assert_eq!(files("api-v2/get.hurl"), [path("global.env")]);
         assert_eq!(files("get.hurl"), [path("global.env")]);
         assert!(settings.variable_available("other", "other", &path("global.env")));
-        assert!(!settings.variable_available("other", "other", &path("private.env")));
+        assert!(!settings.variable_available("other", "other", &path("api/private.env")));
+    }
+
+    #[test]
+    fn migrate_variable_selection_to_physical_folders_and_shared_globals() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).display().to_string();
+        let root = path("one");
+        let other = path("two");
+        let private = path("one/sub/private.env");
+        let global = path("outside/global.env");
+        store::save_state(
+            dir.path(),
+            &json!({
+                "collections":[root, other],
+                "variableFiles":{(private.clone()):root, (global.clone()):null},
+                "selectedVariables":{(root.clone()):[private,global]}
+            }),
+        )
+        .unwrap();
+        let settings = Settings::load(dir.path()).unwrap();
+        assert_eq!(settings.variable_files[&private], Some(path("one/sub")));
+        let active = |root: &str, file: &str| {
+            settings
+                .active_variables(root, &path(file))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(active(&root, "one/a.hurl"), std::slice::from_ref(&global));
+        assert_eq!(active(&other, "two/b.hurl"), std::slice::from_ref(&global));
+        assert_eq!(active(&root, "one/sub/c.hurl"), [private, global]);
     }
 
     #[test]

@@ -63,6 +63,16 @@ Utiliser de préférence `hurl` et `hurlfmt` de la même version que Hurl UI.
 L'application les cherche à côté de son exécutable, dans le `PATH`, puis dans
 les répertoires d'installation usuels. **Preferences** permet d'indiquer le
 chemin de `hurl` ; son voisin `hurlfmt` est alors recherché en priorité.
+
+Les commandes de fenêtre partagent la barre du logo **Hurl UI** lorsque le
+bureau le permet. Sous Linux, la barre intégrée propose les trois boutons
+**Minimize**, **Maximize** ou **Restore**, et **Close**, même si le thème
+du bureau masque certains boutons. Faire glisser l'espace libre pour déplacer
+la fenêtre, ou double-cliquer pour l'agrandir ou la restaurer selon les
+réglages du système. Si le bureau impose sa propre barre de titre, les
+commandes ne sont pas dupliquées. Sous WSLg, privilégier Wayland avec Vulkan :
+le serveur X11 de WSLg peut imposer sa propre barre.
+
 Au survol, les flèches du logo **Hurl UI** font un demi-tour dans le sens
 horaire, puis reviennent en sens inverse au départ de la souris.
 Cliquer sur le logo en haut à gauche pour afficher les sorties
@@ -163,11 +173,19 @@ Windows. Ce contrôle ne teste pas le pilote graphique.
    de l'onglet actif uniquement. Pour modifier le fichier sur disque,
    attendre la fin des exécutions qui le lisent. Quitter avec confirmation
    arrête toutes les exécutions.
-4. Le panneau de résultat distingue **Request** et **Response**. **Request**
+4. Le panneau de résultat distingue **Request** et **Response**. **Request → Raw**
    affiche la méthode, l'URL résolue, les en-têtes réellement envoyés, les
    paramètres et les cookies de l'échange sélectionné. La commande cURL du
    rapport Hurl donne les données d'envoi de l'entrée initiale, pas une
-   retranscription du corps de chaque redirection.
+   retranscription du corps de chaque redirection. **Request → Variables** liste
+   les fichiers chargés dans l'ordre et leur portée au lancement. Cliquer sur
+   un fichier enregistré pour ouvrir son éditeur. En dessous figurent les
+   variables référencées dans la
+   requête, avec leur valeur avant application des filtres. Les captures des
+   entrées précédentes sont prises en compte. Les secrets sont masqués par
+   `***` avant sauvegarde du résultat. Une valeur que Hurl UI ne peut pas
+   déterminer est indiquée comme indisponible. Modifier un fichier ou la
+   sélection après l'envoi ne change pas le résultat enregistré.
 5. En cas de réussite, **Response → Pretty body** affiche la réponse HTTP.
    Hors du runner, en cas d'échec, **Console** s'ouvre à la fin
    de la sortie colorisée de Hurl. Après annulation, **Tests** présente le
@@ -252,12 +270,25 @@ les modifications locales avant de fermer et rouvrir l'onglet.
 
 ### Onglets et déplacements
 
+Chaque nouvel onglet s'ouvre tout à gauche. Sélectionner un onglet déjà ouvert
+ne modifie pas sa position. Si les onglets débordent, les chevrons fixes à
+droite activent l'onglet voisin et le rendent visible. La molette fait défiler
+la barre sans changer la vue active.
+
+Le trait rose en haut de la vue suit le contour de l'onglet actif. Dans
+**Folders**, la ligne sélectionnée est encadrée de gris et ouverte à droite
+sur la vue.
+
 Pour réordonner les onglets, maintenir le bouton gauche sur un titre et le
-glisser sur la moitié gauche ou droite d'un autre onglet. Le trait rose
-indique où l'onglet sera inséré. L'onglet actif reste le même et le nouvel
+glisser vers un autre onglet. Entrer sur un voisin suffit pour intervertir les
+deux onglets. Plus loin, viser la moitié gauche ou droite pour insérer l'onglet
+avant ou après la cible. Le trait rose reste centré sur la séparation, quel que
+soit le côté survolé, et ne montre que les positions qui changent l'ordre.
+L'onglet actif reste le même et le nouvel
 ordre est conservé au redémarrage.
 
-Un clic du milieu ferme l'onglet visé, même inactif. Comme la croix et
+Un clic du milieu ferme l'onglet visé, même inactif. Comme la croix en haut à
+droite de l'onglet actif et
 `Ctrl+W`, il demande confirmation uniquement si l'enregistrement échoue et
 refuse de fermer un onglet dont l'exécution n'est pas terminée.
 
@@ -338,6 +369,8 @@ en laissant de la place à droite. Le séparateur reste déplaçable.
 Cliquer sur une ligne Hurl ou y déplacer le curseur au clavier ouvre le
 formulaire de la requête à droite. Au clavier, le focus reste dans le fichier.
 Sur une ligne vide ou non reconnue, le contour disparaît sans fermer le formulaire.
+**Show file only** agrandit l'éditeur en masquant la requête et la réponse sans
+effacer le dernier résultat. Revenir sur une ligne reconnue rouvre les panneaux.
 Le bouton de disposition ou `Ctrl+J` permet d'empiler le formulaire et la
 réponse ou de les placer côte à côte, sans déplacer le fichier à gauche.
 Le contour rose relie la ligne à ce formulaire. Par exemple,
@@ -444,24 +477,55 @@ vide. Les commandes disponibles dépendent de l'onglet actif.
 
 ## Fichiers de variables et préférences
 
-En haut à droite, **Variable files** permet de cocher plusieurs fichiers `.env`.
-La sélection est mémorisée par dossier racine. Les numéros indiquent l'ordre
+En haut à droite, le sélecteur affiche **no variable files** si aucun fichier
+ne s'applique. Cocher un ou plusieurs fichiers `.env` ou cliquer sur
+**no variable files** en tête de liste pour tout désélectionner.
+Les fichiers hors portée sont grisés. La sélection est mémorisée et partagée
+entre les racines ouvertes. Les numéros indiquent l'ordre
 d'application : si un nom apparaît dans plusieurs fichiers, le dernier coché
 l'emporte. Décocher puis recocher un fichier pour le placer en dernier.
 
-Le bouton **Manage variable files** à côté du sélecteur ouvre la vue de gestion.
+À droite du titre d'un onglet fichier, requête ou runner, **{ }** indique
+les fichiers applicables au prochain lancement. Cliquer dessus pour voir
+la liste ordonnée, puis sur un fichier pour ouvrir son éditeur. Pour un runner,
+un fichier de variables apparaît s'il s'applique à au moins un fichier Hurl
+retenu par le filtre.
+
+Une puce jaune dans la cellule **Value** d'un en-tête avertit qu'une valeur
+comme `{toto}` sera envoyée telle quelle. Utiliser `{{toto}}` pour substituer
+la variable. Hurl UI ne modifie pas la requête.
+
+À la fin d'une exécution, une pastille verte ou rouge juste après le titre de
+l'onglet indique le résultat. Le survol donne le nombre de requêtes réussies
+ou en échec, sans compter les redirections comme des tests supplémentaires.
+
+Le bouton **{ }** (**Manage variable files**) à gauche du sélecteur ouvre la vue de gestion.
 **New variable file** permet de nommer le fichier et de choisir où l'enregistrer ;
 **Open variable file** ouvre un fichier existant. Les fichiers `<nom>.env` à la
 racine d'un dossier ouvert sont également détectés automatiquement.
 
-- **Global** rend le fichier disponible dans tous les dossiers, sans le sélectionner.
-- **Private** limite son utilisation au dossier indiqué et à ses descendants,
-  indépendamment de son emplacement sur disque. Un runner vérifie cette portée
+- **Global** applique le fichier coché à toutes les requêtes, quelle que soit
+  la racine ouverte.
+- **Private** limite son utilisation au dossier qui contient le `.env` et à
+  ses descendants. La portée suit les déplacements du fichier et remplace
+  les anciennes portées personnalisées. Un runner vérifie cette portée
   pour chaque fichier Hurl, même lors d'une exécution depuis un dossier parent.
-- **Edit** ouvre un tableau filtrable par nom. Une ligne vide apparaît dès la
+- Dans le tableau, cliquer sur **Name** pour renommer le fichier, sur son chemin
+  (**Path**) pour le déplacer ou directement sur **Private** ou **Global**
+  dans la colonne **Scope**. Les deux choix restent visibles, avec la portée
+  active en surbrillance. Survoler **Private** indique le dossier concerné.
+  À la création, à la duplication et au déplacement, **Browse** démarre dans
+  le dossier indiqué dans **Save in**. Sous Linux,
+  installer Zenity, KDialog ou YAD pour ce positionnement ; à défaut, le
+  sélecteur du bureau s'ouvre à son emplacement habituel.
+- Le crayon **Edit** apparaît à côté du nom au survol de la ligne. Il ouvre
+  l'éditeur dans le même onglet, à droite de la liste (**Show side by side**)
+  ou en dessous (**Stack panels**). La ligne en cours est surlignée. Choisir
+  un autre fichier remplace l'éditeur après sauvegarde des modifications.
+  Si la saisie est invalide, elle reste visible pour correction.
+- Le tableau de l'éditeur est filtrable par nom. Une ligne vide apparaît dès la
   première saisie ; les noms en double sont refusés même si le filtre les masque.
-- Les actions de la ligne permettent de changer la portée, de déplacer ou renommer
-  le fichier et de dupliquer uniquement les variables publiques.
+- **Duplicate public variables** copie uniquement les variables publiques.
 - **Remove** retire le fichier de l'interface sans toucher au disque. Pour effacer
   aussi le fichier et ses secrets, cocher l'option correspondante puis confirmer
   avec **Delete from disk**.

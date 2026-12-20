@@ -27,14 +27,17 @@ use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::tree::tree;
-use gpui_kit::component::{ActiveTheme, Disableable, Icon, Selectable, Sizable, WindowExt};
+use gpui_kit::component::{
+    ActiveTheme, Disableable, Icon, Selectable, Sizable, TitleBar, WindowExt,
+};
 use gpui_kit::prelude::{
     FluentBuilder, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled,
 };
 use gpui_kit::{
-    Action, Anchor, App, AppContext, ClickEvent, ClipboardItem, Context, Div, ElementId, EntityId,
-    Focusable, FontWeight, Hsla, IntoElement, MouseButton, MouseMoveEvent, Pixels, Point, Render,
-    SharedString, StyledImage, Window, canvas, div, img, point, px, relative, rgb, uniform_list,
+    Action, Anchor, App, AppContext, BoxShadow, ClickEvent, ClipboardItem, Context, Div, ElementId,
+    EntityId, Focusable, FontWeight, Hsla, IntoElement, MouseButton, MouseMoveEvent, Pixels, Point,
+    Render, SharedString, StyledImage, Window, canvas, div, img, point, px, relative, rgb,
+    uniform_list,
 };
 use hurlui_core::{
     collection,
@@ -48,6 +51,8 @@ type Outcome = Result<(), String>;
 const TREE_INDENT: Pixels = px(16.);
 const FOLDER_ROW_HEIGHT: Pixels = px(36.);
 const FOLDER_OPEN_SIZE: Pixels = px(20.);
+const FRAME_INSET: Pixels = px(5.);
+const TAB_NAV_WIDTH: Pixels = px(56.);
 
 struct DragLabel {
     text: String,
@@ -57,21 +62,64 @@ struct DragLabel {
 struct DragTab(Dirty);
 
 fn tab_drop_zone(slot: usize, after: bool, cx: &Cx) -> Div {
+    // The two halves of a gap share the same centre, not two adjacent borders.
+    let marker = div()
+        .absolute()
+        // GPUI evaluates group_drag_over only for children with a hitbox.
+        .cursor_grabbing()
+        .top_0()
+        .bottom_0()
+        .w(px(2.))
+        .when(after, |d| d.right(-px(1.)))
+        .when(!after, |d| d.left(-px(1.)))
+        .group_drag_over::<DragTab>("tab-drop", |d| d.bg(cx.theme().ring));
     div()
+        .group("tab-drop")
+        .cursor_grabbing()
         .h_full()
         .flex_1()
-        .drag_over::<DragTab>(move |style, _, _, cx| {
-            let style = style.border_color(cx.theme().ring);
-            if after {
-                style.border_r_2()
-            } else {
-                style.border_l_2()
-            }
-        })
+        .child(marker)
         .on_drop(cx.listener(move |ui, source: &DragTab, _, cx| {
             ui.move_tab(&source.0, slot);
             cx.notify();
         }))
+}
+
+fn tab_navigation(active: usize, count: usize, cx: &Cx) -> Div {
+    let arrow = |id, icon, label, target: Option<usize>| {
+        tool(id, icon, label, cx, move |ui, _, _| {
+            if let Some(index) = target {
+                ui.active = index;
+                ui.sync_selection();
+            }
+            Ok(())
+        })
+        .xsmall()
+        .disabled(target.is_none())
+    };
+    line()
+        .flex_none()
+        .w(TAB_NAV_WIDTH)
+        .h_full()
+        .justify_center()
+        .bg(cx.theme().sidebar)
+        .border_b_1()
+        .border_color(cx.theme().ring.opacity(0.65))
+        .shadow(vec![
+            BoxShadow::new(-px(3.), px(0.), rgb(0x111827).opacity(0.2).into()).blur_radius(px(6.)),
+        ])
+        .child(arrow(
+            "tab-left",
+            IconName::ChevronLeft,
+            "Tab to the left",
+            (active + 1 < count).then_some(active + 1),
+        ))
+        .child(arrow(
+            "tab-right",
+            IconName::ChevronRight,
+            "Tab to the right",
+            active.checked_sub(1),
+        ))
 }
 
 impl Render for DragLabel {
@@ -170,19 +218,23 @@ fn runner_mode_switch(selected: RunMode, cx: &Cx) -> ButtonGroup {
             ("runner-parallel", "Parallel mode", RunMode::Parallel),
         ]
         .map(|(id, label, mode)| {
-            Button::new(id)
+            mode_button(id, mode == selected, cx)
                 .icon(mode.icon())
                 .tooltip(label)
                 .accessibility_label(label)
-                .selected(mode == selected)
-                .aria_selected(mode == selected)
-                .when(mode == selected, |b| b.bg(cx.theme().ring.opacity(0.14)))
                 .on_click(cx.listener(move |ui, _, _, cx| {
                     ui.tabs[ui.active].run_mode = mode;
                     cx.notify();
                 }))
         }),
     )
+}
+
+fn mode_button(id: impl Into<ElementId>, selected: bool, cx: &Cx) -> Button {
+    Button::new(id)
+        .selected(selected)
+        .aria_selected(selected)
+        .when(selected, |b| b.bg(cx.theme().ring.opacity(0.14)))
 }
 
 #[derive(Clone, Copy)]
@@ -644,6 +696,21 @@ fn variable_choices(ui: &Workspace, mut choices: Vec<String>) -> Vec<String> {
     choices
 }
 
+const BRACE_HINT: &str =
+    "Single braces send literal text. Use double braces for a variable: {{name}}.";
+
+fn brace_warning(id: impl Into<ElementId>) -> impl IntoElement {
+    div()
+        .id(id)
+        .test_support()
+        .aria_label(BRACE_HINT)
+        .size(px(8.))
+        .flex_none()
+        .rounded_full()
+        .bg(rgb(0xeab308))
+        .tooltip(|w, cx| Tooltip::new(BRACE_HINT).build(w, cx))
+}
+
 fn pair_fields(pair: &Pair, i: usize, section: Option<usize>, cx: &Cx) -> (Input, Input) {
     let mut name = Input::new(&pair.name).id(("name", i));
     let mut value = Input::new(&pair.value).id(("value", i));
@@ -677,6 +744,9 @@ fn pair_fields(pair: &Pair, i: usize, section: Option<usize>, cx: &Cx) -> (Input
                 "Choose variable",
                 move |cx| variable_choices(workspace.read(cx), vec![]),
             ));
+        }
+        Some(1) if editor::single_braces(&pair.value.read(cx).value()) => {
+            value = value.suffix(brace_warning(("header-braces", i)));
         }
         Some(7) => {
             value = value.suffix(picker(
@@ -1390,7 +1460,7 @@ fn outcome_tone(report: &serde_json::Value) -> BadgeTone {
     }
 }
 
-fn output(tab: &super::Tab, cx: &Cx) -> Div {
+fn output(ui: &Workspace, tab: &super::Tab, cx: &Cx) -> Div {
     let results = &tab.results;
     let running = tab.running.is_some();
     let mut panel = column().size_full().p_3();
@@ -1585,30 +1655,56 @@ fn output(tab: &super::Tab, cx: &Cx) -> Div {
                 ),
         );
     }
-    if !results.show_request {
-        panel = panel.child(
-            line()
-                .gap_0()
-                .flex_none()
-                .flex_wrap()
-                .border_b_1()
-                .pb_2()
-                .border_color(cx.theme().border)
-                .children(PANES.iter().enumerate().map(|(i, &(pane, name))| {
-                    tab_button(
-                        button(("response", i), name, cx, move |ui, w, cx| {
-                            let r = &mut ui.tabs[ui.active].results;
-                            r.pane = pane;
-                            r.refresh(w, cx);
-                            Ok(())
-                        })
-                        .ghost()
-                        .disabled(call.is_none() && !matches!(pane, Pane::Tests | Pane::Console)),
-                        results.pane == pane,
-                        cx,
-                    )
-                })),
-        );
+    let tabs = line()
+        .gap_0()
+        .flex_none()
+        .flex_wrap()
+        .border_b_1()
+        .pb_2()
+        .border_color(cx.theme().border);
+    panel = panel.child(if results.show_request {
+        tabs.children(
+            [
+                ("request-raw", "Raw", false),
+                ("request-variables", "Variables", true),
+            ]
+            .map(|(id, name, variables)| {
+                tab_button(
+                    button(id, name, cx, move |ui, w, cx| {
+                        let r = &mut ui.tabs[ui.active].results;
+                        r.show_variables = variables;
+                        r.refresh(w, cx);
+                        Ok(())
+                    })
+                    .ghost(),
+                    results.show_variables == variables,
+                    cx,
+                )
+            }),
+        )
+    } else {
+        tabs.children(PANES.iter().enumerate().map(|(i, &(pane, name))| {
+            tab_button(
+                button(("response", i), name, cx, move |ui, w, cx| {
+                    let r = &mut ui.tabs[ui.active].results;
+                    r.pane = pane;
+                    r.refresh(w, cx);
+                    Ok(())
+                })
+                .ghost()
+                .disabled(call.is_none() && !matches!(pane, Pane::Tests | Pane::Console)),
+                results.pane == pane,
+                cx,
+            )
+        }))
+    });
+    if results.show_request
+        && results.show_variables
+        && let Some(files) = report["variableFiles"].as_array()
+    {
+        panel = panel
+            .child(ui.result_variable_files(files, &report["variableScopes"], cx))
+            .child(caption("Variables", cx));
     }
     if let Some(notice) = &results.notice {
         panel = panel.child(
@@ -2564,10 +2660,19 @@ impl Workspace {
         let indent_step = TREE_INDENT.min(max_indent / 2.);
         column()
             .size_full()
+            .relative()
             .p_2()
-            .border_r_1()
-            .border_color(cx.theme().border)
+            .pr(px(9.))
             .bg(cx.theme().sidebar)
+            .child(
+                div()
+                    .absolute()
+                    .right_0()
+                    .top_0()
+                    .h_full()
+                    .w(px(1.))
+                    .bg(cx.theme().border),
+            )
             .child(
                 line()
                     .pl_1()
@@ -2721,9 +2826,8 @@ impl Workspace {
                                     .aria_selected(active)
                                     .w_full()
                                     .h(px(30.))
-                                    .px_1()
-                                    .pl(px(2.) + indent)
-                                    .rounded_md()
+                                    .pr(px(17.))
+                                    .pl(px(6.) + indent)
                                     .cursor_pointer()
                                     .flex()
                                     .gap_0()
@@ -2742,9 +2846,35 @@ impl Workspace {
                                         )
                                     })
                                     .when(row.depth == 0, |d| d.font_weight(FontWeight::SEMIBOLD))
-                                    .when(active, |d| d.bg(cx.theme().ring.opacity(0.14)))
+                                    .when(active, |d| {
+                                        d.relative().child(
+                                            div()
+                                                .absolute()
+                                                .left(px(4.))
+                                                .right_0()
+                                                .top_0()
+                                                .bottom_0()
+                                                .rounded_l_md()
+                                                .bg(cx.theme().background)
+                                                .border_l_1()
+                                                .border_t_1()
+                                                .border_b_1()
+                                                .border_color(
+                                                    cx.theme().muted_foreground.opacity(0.42),
+                                                )
+                                                .shadow(vec![
+                                                    BoxShadow::new(
+                                                        -px(1.),
+                                                        px(1.),
+                                                        rgb(0x111827).opacity(0.20).into(),
+                                                    )
+                                                    .blur_radius(px(4.)),
+                                                ]),
+                                        )
+                                    })
                                     .when(!active, |d| {
-                                        d.hover(|d| d.bg(cx.theme().foreground.opacity(0.06)))
+                                        d.rounded_md()
+                                            .hover(|d| d.bg(cx.theme().foreground.opacity(0.06)))
                                     })
                                     .group("tree-row")
                                     .when(row.target == Target::File && !expandable, |d| {
@@ -2811,7 +2941,11 @@ impl Workspace {
                     }),
                 )
                 .track_scroll(&self.tree_scroll)
-                .size_full()
+                // Paint through the scrollbar gutter to the pane, leaving room for the shadow.
+                .h_full()
+                .flex_1()
+                .ml(-px(4.))
+                .mr(-px(13.))
                 .map(|list| {
                     div()
                         .relative()
@@ -3184,6 +3318,9 @@ impl Workspace {
             Document::Entry(_) | Document::File(_) | Document::Runner
         );
         let running = tab.running.is_some();
+        let file_only = matches!(tab.document, Document::File(_))
+            && tab.assist.is_none()
+            && (tab.hide_response || (!running && tab.results.reports.is_empty()));
         let mut tools = line()
             .flex_none()
             .gap_2()
@@ -3195,10 +3332,39 @@ impl Workspace {
             tools = request_fields(tools, form, cx);
         } else {
             tools = tools.child(
-                div()
-                    .flex_1()
-                    .truncate()
-                    .child(basename(&tab.title).to_owned()),
+                div().flex_1().truncate().child(
+                    basename(if matches!(tab.document, Document::Environment { .. }) {
+                        &tab.path
+                    } else {
+                        &tab.title
+                    })
+                    .to_owned(),
+                ),
+            );
+        }
+        if matches!(tab.document, Document::File(_)) && !file_only {
+            tools = tools.child(
+                tool(
+                    "expand-file",
+                    IconName::Maximize2,
+                    "Show file only",
+                    cx,
+                    |ui, w, cx| {
+                        let tab = &mut ui.tabs[ui.active];
+                        tab.clear_link();
+                        tab.assist = None;
+                        tab.hide_response = true;
+                        if let Document::File(code) = &tab.document {
+                            w.focus(&code.read(cx).focus_handle(cx), cx);
+                        }
+                        Ok(())
+                    },
+                )
+                .disabled(
+                    tab.assist
+                        .as_ref()
+                        .is_some_and(|a| a.error.is_some() || a.changed.get()),
+                ),
             );
         }
         if tab.edit_key().is_some() {
@@ -3383,11 +3549,7 @@ impl Workspace {
             Document::Runner => body = self.folder_results(cx),
             Document::Environment { rows, filter, .. } => {
                 body = body
-                    .child(
-                        line()
-                            .child(caption("VARIABLE FILE", cx))
-                            .child(div().text_xs().truncate().child(tab.path.clone())),
-                    )
+                    .child(div().text_xs().truncate().child(tab.path.clone()))
                     .child(
                         line()
                             .child(
@@ -3405,6 +3567,41 @@ impl Workspace {
                             )),
                     )
                     .child(pair_table(rows, Some(filter), None, None, cx));
+                let (id, list_min, editor_min) = if vertical {
+                    ("variables-stacked", px(125.), px(180.))
+                } else {
+                    ("variables-side-by-side", px(360.), px(320.))
+                };
+                let editor = view
+                    .size_full()
+                    .when(vertical, |d| d.border_t_1())
+                    .when(!vertical, |d| d.border_l_1())
+                    .border_color(cx.theme().border)
+                    .child(body);
+                let split = fit::split(id, vertical, Fit::Variables, w, cx)
+                    .child(
+                        resizable_panel()
+                            .size_range(list_min..Pixels::MAX)
+                            .child(self.variable_files_view(cx).size_full()),
+                    )
+                    .child(
+                        resizable_panel()
+                            .size_range(editor_min..Pixels::MAX)
+                            .child(editor),
+                    );
+                return column().flex_1().child(
+                    div()
+                        .id("variables-layout")
+                        .size_full()
+                        .overflow_scroll()
+                        .child(
+                            div()
+                                .size_full()
+                                .when(vertical, |d| d.min_h(list_min + editor_min))
+                                .when(!vertical, |d| d.min_w(list_min + editor_min))
+                                .child(split),
+                        ),
+                );
             }
             Document::Options(_) | Document::Preferences { .. } => {
                 body = body.gap_3().when(!vertical, |d| d.flex_row());
@@ -3491,6 +3688,9 @@ impl Workspace {
                     );
             }
         }
+        if file_only {
+            return view.child(body);
+        }
         if runnable {
             let min_height = match &tab.document {
                 Document::Entry(form) if form.section == 8 => px(500.),
@@ -3558,7 +3758,7 @@ impl Workspace {
                 .when(response_below, |panel| panel.border_t_1())
                 .when(!response_below, |panel| panel.border_l_1())
                 .border_color(cx.theme().border)
-                .child(output(tab, cx).min_h(px(225.)));
+                .child(output(self, tab, cx).min_h(px(225.)));
             if let (Document::File(code), Some(assist)) = (&tab.document, &tab.assist) {
                 let form = &assist.form;
                 let min_height = px(if form.section == 8 { 480. } else { 310. });
@@ -3814,7 +4014,10 @@ impl Render for Workspace {
             }
         }
         let vertical = self.settings.prefs.layout == "vertical";
-        let compact = window.viewport_size().width < px(960.);
+        let padding = gpui_kit::component::window_paddings(window);
+        let inner_width =
+            window.viewport_size().width - FRAME_INSET * 2. - padding.left - padding.right;
+        let compact = inner_width < px(960.);
         let theme = match self.settings.prefs.theme.as_str() {
             "dark" => IconName::Moon,
             _ => IconName::Sun,
@@ -3830,13 +4033,9 @@ impl Render for Workspace {
             window,
             cx,
         );
-        let bar = line()
+        let folder_tools = line()
             .flex_none()
-            .h(px(46.))
-            .px_3()
-            .bg(cx.theme().sidebar)
-            .border_b_1()
-            .border_color(cx.theme().border)
+            .occlude()
             .child(
                 line()
                     .id("about")
@@ -3922,8 +4121,10 @@ impl Render for Workspace {
                     ui.commands(w, cx);
                     Ok(())
                 },
-            ))
-            .child(div().flex_1().min_w_0())
+            ));
+        let settings_tools = line()
+            .occlude()
+            .pr_3()
             .child(self.variable_selector(cx))
             .child(
                 tool(
@@ -3957,6 +4158,59 @@ impl Render for Workspace {
                 cx,
                 Workspace::preferences,
             ));
+        // Some Linux desktops only put Close in their preferred button layout.
+        let client_controls = cfg!(target_os = "linux")
+            && matches!(
+                window.window_decorations(),
+                gpui_kit::Decorations::Client { .. }
+            );
+        let settings_tools = settings_tools.when(client_controls, |tools| {
+            let workspace = cx.entity();
+            let (zoom, icon) = if window.is_maximized() {
+                ("Restore", IconName::WindowRestore)
+            } else {
+                ("Maximize", IconName::WindowMaximize)
+            };
+            let control = |id, icon, label: &'static str| {
+                Button::new(id)
+                    .ghost()
+                    .icon(icon)
+                    .accessibility_label(label)
+                    .tooltip(label)
+            };
+            tools
+                .child(div().mx_1().w(px(1.)).h(px(18.)).bg(cx.theme().border))
+                .child(
+                    control("minimize", IconName::WindowMinimize, "Minimize")
+                        .on_click(|_, w, _| w.minimize_window()),
+                )
+                .child(control("maximize", icon, zoom).on_click(|_, w, _| w.zoom_window()))
+                .child(control("close", IconName::WindowClose, "Close").on_click(
+                    move |_, window, cx| {
+                        if Self::should_close(workspace.clone(), window, cx) {
+                            window.remove_window();
+                        }
+                    },
+                ))
+        });
+        let bar = TitleBar::new()
+            .h(px(46.))
+            .rounded_t_md()
+            .bg(cx.theme().sidebar)
+            .border_color(cx.theme().border)
+            .window_controls(!client_controls)
+            .child(folder_tools)
+            .child(settings_tools);
+        if !cx.has_active_drag() {
+            self.dragged_tab = None;
+        }
+        let dragged = self.dragged_tab.as_ref().and_then(|source| {
+            self.tabs
+                .iter()
+                .position(|tab| tab.dirty.same_document(source))
+        });
+        // Both slots bordering the source would reinsert it in its current position.
+        let accepts = |slot: usize| dragged.is_some_and(|from| slot != from && slot != from + 1);
         let mut body = column().size_full().gap_0();
         if let Some(prompt) = &self.prompt {
             let moving = prompt.op == Operation::Move;
@@ -4018,16 +4272,33 @@ impl Render for Workspace {
             );
         }
         if !self.tabs.is_empty() {
+            let outline = cx.theme().ring.opacity(0.65);
+            let overflow = self.tab_overflow.get();
+            let measured = self.tab_overflow.clone();
+            let scroll = self.tab_scroll.clone();
+            let active_item = self.tabs.len() - 1 - self.active;
             body = body.child(
                 line()
+                    .relative()
                     .flex_none()
+                    .gap_0()
                     .h(px(38.))
+                    .overflow_hidden()
                     .bg(cx.theme().sidebar)
-                    .border_b_1()
-                    .border_color(cx.theme().border)
+                    .on_children_prepainted(move |_, w, _| {
+                        // Discount the space taken by the arrows themselves when the bar grows.
+                        let reserved = if overflow { TAB_NAV_WIDTH } else { px(0.) };
+                        let needed = scroll.max_offset().x > reserved;
+                        if measured.replace(needed) != needed {
+                            scroll.scroll_to_item(active_item);
+                            w.request_animation_frame();
+                        }
+                    })
+                    .child(div().absolute().bottom_0().w_full().h(px(1.)).bg(outline))
                     .child(
                         line()
-                            .gap_1()
+                            .items_end()
+                            .gap(px(4.))
                             .px_1()
                             .h_full()
                             .flex_1()
@@ -4053,7 +4324,7 @@ impl Render for Workspace {
                                     }
                                 }
                             })
-                            .children(self.tabs.iter().enumerate().map(|(i, tab)| {
+                            .children(self.tabs.iter().enumerate().rev().map(|(i, tab)| {
                                 let active = i == self.active;
                                 let icon = match &tab.document {
                                     Document::Runner => Some(object_icon(IconName::FolderOpen, cx)),
@@ -4073,6 +4344,7 @@ impl Render for Workspace {
                                 } else {
                                     request_name
                                 };
+                                let title = tab.title.clone();
                                 let tab_button = action(("tab", i), cx, move |ui, _, _| {
                                     ui.active = i;
                                     ui.sync_selection();
@@ -4083,7 +4355,6 @@ impl Render for Workspace {
                                 .when(tab.running.is_some(), |b| {
                                     b.icon(Icon::new(IconName::Clock).text_color(cx.theme().info))
                                 })
-                                .tooltip(tab.title.clone())
                                 .accessibility_label(label.clone())
                                 .when(tab.save_error.is_some(), |b| {
                                     b.child(div().size(px(7.)).rounded_full().bg(cx.theme().danger))
@@ -4091,15 +4362,58 @@ impl Render for Workspace {
                                 .when_some(icon, |b, icon| {
                                     b.child(icon.id(("tab-icon", i)).test_support())
                                 })
-                                .child(div().max_w(px(180.)).truncate().child(label.clone()));
+                                .child(
+                                    div()
+                                        .id(("tab-title", i))
+                                        .test_support()
+                                        .max_w(px(180.))
+                                        .truncate()
+                                        .tooltip(move |w, cx| {
+                                            Tooltip::new(title.clone()).build(w, cx)
+                                        })
+                                        .child(label.clone()),
+                                )
+                                .when_some(
+                                    tab.results.test_status(),
+                                    |b, (passed, hint)| {
+                                        let tone = if passed {
+                                            BadgeTone::Success
+                                        } else {
+                                            BadgeTone::Failure
+                                        };
+                                        b.child(
+                                            div()
+                                                .id(("tab-status", i))
+                                                .test_support()
+                                                .aria_label(hint.clone())
+                                                .size(px(9.))
+                                                .flex_none()
+                                                .rounded_full()
+                                                .bg(tone.color(cx))
+                                                .tooltip(move |w, cx| {
+                                                    Tooltip::new(hint.clone()).build(w, cx)
+                                                }),
+                                        )
+                                    },
+                                );
+                                let workspace = cx.weak_entity();
                                 line()
                                     .id(("tab-strip", i))
-                                    .on_drag(DragTab(tab.dirty.clone()), move |_, offset, _, cx| {
-                                        cx.new(|_| DragLabel {
-                                            text: label.clone(),
-                                            offset_y: offset.y + px(12.),
-                                        })
-                                    })
+                                    .test_support()
+                                    .relative()
+                                    .on_drag(
+                                        DragTab(tab.dirty.clone()),
+                                        move |source, offset, _, cx| {
+                                            let _ = workspace.update(cx, |ui, cx| {
+                                                ui.dragged_tab = Some(source.0.clone());
+                                                cx.notify();
+                                            });
+                                            cx.new(|_| DragLabel {
+                                                text: label.clone(),
+                                                offset_y: offset.y + px(12.),
+                                            })
+                                        },
+                                    )
                                     .on_aux_click(cx.listener(
                                         move |ui, event: &ClickEvent, w, cx| {
                                             if event.is_middle_click() {
@@ -4109,35 +4423,43 @@ impl Render for Workspace {
                                         },
                                     ))
                                     .flex_none()
-                                    .h(px(31.))
-                                    .rounded_md()
+                                    .h(px(34.))
+                                    .rounded_t_md()
                                     .px_1()
                                     .gap_0()
-                                    .border_1()
+                                    .border_t_1()
+                                    .border_l_1()
+                                    .border_r_1()
                                     .border_color(if active {
-                                        cx.theme().ring.opacity(0.65)
+                                        outline
                                     } else {
                                         cx.theme().transparent
                                     })
                                     .when(active, |d| d.bg(cx.theme().background))
                                     .when(!active, |d| d.text_color(cx.theme().muted_foreground))
                                     .child(tab_button)
+                                    .when_some(self.tab_variables(i, cx), |d, variables| {
+                                        d.child(variables)
+                                    })
                                     .when(active, |d| {
-                                        d.child(
-                                            tool(
-                                                "close",
-                                                IconName::X,
-                                                "Close tab",
-                                                cx,
-                                                move |ui, w, cx| {
-                                                    ui.close(i, w, cx);
-                                                    Ok(())
-                                                },
-                                            )
-                                            .xsmall(),
+                                        d.pr(px(20.)).child(
+                                            div().absolute().top(px(1.)).right(px(1.)).child(
+                                                tool(
+                                                    "close-tab",
+                                                    IconName::X,
+                                                    "Close tab",
+                                                    cx,
+                                                    move |ui, w, cx| {
+                                                        ui.close(i, w, cx);
+                                                        Ok(())
+                                                    },
+                                                )
+                                                .xsmall()
+                                                .size(px(16.)),
+                                            ),
                                         )
                                     })
-                                    .when(cx.has_active_drag(), |d| {
+                                    .when(accepts(i) || accepts(i + 1), |d| {
                                         d.child(
                                             line()
                                                 .absolute()
@@ -4146,21 +4468,28 @@ impl Render for Workspace {
                                                 .left(-px(3.))
                                                 .right(-px(3.))
                                                 .gap_0()
-                                                .child(tab_drop_zone(i, false, cx))
-                                                .child(tab_drop_zone(i + 1, true, cx)),
+                                                .when(accepts(i + 1), |d| {
+                                                    d.child(tab_drop_zone(i + 1, false, cx))
+                                                })
+                                                .when(accepts(i), |d| {
+                                                    d.child(tab_drop_zone(i, true, cx))
+                                                }),
                                         )
                                     })
                             }))
-                            .when(cx.has_active_drag(), |bar| {
-                                bar.child(tab_drop_zone(self.tabs.len(), false, cx))
+                            .when(accepts(0), |bar| {
+                                bar.child(tab_drop_zone(0, false, cx).ml(-px(2.)).h(px(34.)))
                             }),
-                    ),
+                    )
+                    .when(overflow, |bar| {
+                        bar.child(tab_navigation(self.active, self.tabs.len(), cx))
+                    }),
             );
         }
         let min_width = px(260.);
-        let max_width = (window.viewport_size().width - px(470.)).max(min_width);
+        let max_width = (inner_width - px(470.)).max(min_width);
         let width = px(self.settings.sidebar_width.unwrap_or(344.)).clamp(min_width, max_width);
-        let available = window.viewport_size().width - if self.sidebar { width } else { px(0.) };
+        let available = inner_width - if self.sidebar { width } else { px(0.) };
         body = body.child(self.content(available, window, cx));
         let main = column().flex_1().child(
             fit::split("workspace", false, Fit::Sidebar, window, cx)
@@ -4174,7 +4503,10 @@ impl Render for Workspace {
                 )
                 .child(resizable_panel().child(body)),
         );
-        div()
+        let surface = div()
+            .relative()
+            .rounded_md()
+            .shadow_md()
             .flex()
             .flex_col()
             .size_full()
@@ -4233,6 +4565,7 @@ impl Render for Workspace {
             .child(
                 line()
                     .flex_none()
+                    .rounded_b_md()
                     .text_xs()
                     .gap_2()
                     .bg(cx.theme().sidebar)
@@ -4290,6 +4623,12 @@ impl Render for Workspace {
                     .rounded_md()
                     .border_1()
                     .border_color(cx.theme().ring),
-            )
+            );
+        div()
+            .size_full()
+            .rounded_lg()
+            .bg(cx.theme().border)
+            .p(FRAME_INSET)
+            .child(surface)
     }
 }

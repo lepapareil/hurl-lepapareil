@@ -31,7 +31,7 @@ pub fn register_xml() {
     );
 }
 
-pub use hurl::{FileIndex, Help, METHODS, QUERIES, diagnose};
+pub use hurl::{FileIndex, Help, METHODS, QUERIES, diagnose, single_braces};
 
 pub type Field = Entity<InputState>;
 pub type Code = Entity<EditorState>;

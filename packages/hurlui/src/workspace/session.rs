@@ -92,6 +92,7 @@ impl Workspace {
             .tabs
             .iter()
             .enumerate()
+            .rev()
             .filter_map(|(i, tab)| {
                 let (kind, entry) = match &tab.document {
                     Document::File(_) => (TabKind::Hurl, None),
@@ -153,6 +154,15 @@ impl Workspace {
         }
         self.restoring = true;
         let mut tabs = self.settings.open_tabs.clone();
+        // Older sessions could contain several independent variable editors.
+        if let Some(path) = tabs
+            .iter()
+            .filter(|t| t.kind == TabKind::VariableFile)
+            .max_by_key(|t| t.active)
+            .map(|t| t.path.clone())
+        {
+            tabs.retain(|t| t.kind != TabKind::VariableFile || t.path == path);
+        }
         let mut seen = std::collections::HashSet::new();
         tabs.retain(|t| seen.insert((t.path.clone(), t.kind.clone(), t.entry)));
         let roots = self.settings.collections.clone();
@@ -191,7 +201,16 @@ impl Workspace {
                 let opening = ui.opening.take();
                 let prompt = ui.prompt.take();
                 let mut active = None;
-                for (saved, result) in loaded {
+                // Saved sessions list tabs in their visual, left-to-right order.
+                for (saved, result) in loaded.into_iter().rev() {
+                    if saved.kind == TabKind::VariableFile
+                        && ui
+                            .tabs
+                            .iter()
+                            .any(|t| matches!(t.document, Document::Environment { .. }))
+                    {
+                        continue;
+                    }
                     if !matches!(
                         saved.kind,
                         TabKind::Preferences
@@ -243,7 +262,7 @@ impl Workspace {
                 if let Some(index) = current.or(active) {
                     ui.active = index;
                 }
-                ui.tab_scroll.scroll_to_item(ui.active);
+                ui.reveal_tab(ui.active);
                 if ui.opening.is_none() && ui.selected.is_none() && ui.prompt.is_none() {
                     if let Some(i) = ui
                         .settings
@@ -278,9 +297,7 @@ impl Workspace {
             Restored::Runner(row) => self.preview_runner(&row),
             Restored::Options(row, raw) => self.options(&row, Some(raw), w, cx)?,
             Restored::VariableFile(path) => self.edit_variable_file(&path, w, cx)?,
-            Restored::VariableFiles => {
-                self.open_tool("Variable files", Document::VariableFiles, Dirty::default());
-            }
+            Restored::VariableFiles => self.manage_variables(),
             Restored::Preferences => self.preferences(w, cx)?,
             Restored::Search => self.open_tool("Search", Document::Search, Dirty::default()),
         }

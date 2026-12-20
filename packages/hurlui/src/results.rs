@@ -74,6 +74,9 @@ pub struct Results {
     pub selected_entry: Option<usize>,
     pub passed: usize,
     pub failed: usize,
+    passed_tests: usize,
+    failed_tests: usize,
+    cancelled: bool,
     pub duration_ms: u64,
     retained_bytes: usize,
     // Keep file order even when a later file completes first.
@@ -81,6 +84,7 @@ pub struct Results {
     pub selected: usize,
     pub call: usize,
     pub show_request: bool,
+    pub show_variables: bool,
     pub pane: Pane,
     pub output: Option<Code>,
     pub preview: Option<Preview>,
@@ -243,6 +247,24 @@ fn sent_request(entry: &Value, request: &Value) -> String {
     output
 }
 
+fn request_variables(report: &Value, entry: &Value) -> String {
+    if !report["variableFiles"].is_array() {
+        return "Variable information unavailable for this run.".into();
+    }
+    let mut output = String::new();
+    match entry["variables"].as_array() {
+        None => output.push_str("Variable information unavailable for this request."),
+        Some(vars) if vars.is_empty() => output.push_str("No variables used."),
+        Some(vars) => {
+            for var in vars {
+                let value = var["value"].as_str().unwrap_or("(unavailable)");
+                writeln!(output, "{} = {value}", text(&var["name"])).unwrap();
+            }
+        }
+    }
+    output
+}
+
 fn raw_response(response: &Value) -> String {
     let mut output = format!(
         "{} {}\n{}\n",
@@ -279,6 +301,21 @@ pub fn summary(report: &Value) -> String {
 }
 
 impl Results {
+    pub fn test_status(&self) -> Option<(bool, String)> {
+        if self.cancelled || self.reports.len() != self.files.len().max(1) {
+            return None;
+        }
+        let (count, status) = if self.failed_tests > 0 {
+            (self.failed_tests, "failed")
+        } else if self.passed_tests > 0 {
+            (self.passed_tests, "passed")
+        } else {
+            return None;
+        };
+        let unit = if count == 1 { "test" } else { "tests" };
+        Some((self.failed_tests == 0, format!("{count} {unit} {status}")))
+    }
+
     pub fn prepare_folder(
         &mut self,
         folder: &hurlui_core::collection::Collection,
@@ -487,6 +524,19 @@ impl Results {
     }
 
     fn add_report(&mut self, index: usize, report: Value) {
+        // One test per Hurl entry, not per redirect or assertion.
+        let entries = list(&report["entries"]);
+        if report["cancelled"] == true {
+            self.cancelled = true;
+        } else if report["success"] == true {
+            self.passed_tests += entries.len();
+        } else {
+            let failures = entries
+                .iter()
+                .filter(|entry| entry["failed"] == true)
+                .count();
+            self.failed_tests += failures.max(1);
+        }
         if !self.files.is_empty() {
             if report["success"] == true {
                 self.passed += 1;
@@ -525,12 +575,12 @@ impl Results {
             return;
         }
         if self.show_request {
-            self.output = Some(code(
-                sent_request(entry, &call["request"]),
-                "text",
-                window,
-                cx,
-            ));
+            let content = if self.show_variables {
+                request_variables(report, entry)
+            } else {
+                sent_request(entry, &call["request"])
+            };
+            self.output = Some(code(content, "text", window, cx));
             return;
         }
         if self.pane == Pane::PrettyBody

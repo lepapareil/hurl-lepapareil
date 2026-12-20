@@ -227,12 +227,61 @@ fn variable_files_override_in_selection_order_but_mask_all_secrets() {
         "ordered",
         "GET {{base_url}}/echo\nX-Token: {{token}}\nHTTP 200\n",
     );
-    for paths in [[&local, &external], [&external, &local]] {
+    for (paths, expected) in [
+        ([&local, &external], "public-value"),
+        ([&external, &local], "***"),
+    ] {
         let result = fx.run(&file, json!({"environment":null,"variableFiles": paths}));
         assert_eq!(result["success"], true, "{}", result["stderr"]);
+        assert_eq!(result["variableFiles"], json!(paths));
+        assert_eq!(
+            result["entries"][0]["variables"][1],
+            json!({"name":"token", "value":expected})
+        );
         assert!(!result.to_string().contains("s3cr3t-value"));
     }
     assert_eq!(*fx.tokens.lock().unwrap(), ["public-value", "s3cr3t-value"]);
+}
+
+#[test]
+fn request_variables_follow_captures_and_exclude_unused_values() {
+    let Some(fx) = fixture("request-variables") else {
+        return;
+    };
+    let file = fx.file(
+        "chain",
+        r#"# {{unused}}
+GET {{base_url}}/user
+HTTP 200
+[Captures]
+id: jsonpath "$.id"
+private: jsonpath "$.name" redact
+
+POST {{base_url}}/user
+X-Id: {{ id }}
+X-Private: {{private}}
+{"x":"{{mode}}","again":"{{mode}}"}
+HTTP 200
+"#,
+    );
+    let result = fx.run(
+        &file,
+        json!({"extraArgs":"--variable mode=demo --variable unused=ignored"}),
+    );
+    assert_eq!(result["success"], true, "{}", result["errors"]);
+    let first = &result["entries"][0]["variables"];
+    assert_eq!(first.as_array().unwrap().len(), 1);
+    assert_eq!(first[0]["name"], "base_url");
+    assert_eq!(
+        result["entries"][1]["variables"],
+        json!([
+            first[0],
+            {"name":"id","value":"7"},
+            {"name":"mode","value":"demo"},
+            {"name":"private","value":"***"}
+        ])
+    );
+    assert!(!result.to_string().contains("bob"));
 }
 
 #[test]
@@ -343,8 +392,13 @@ fn runs_a_file_and_reports_entries() {
             "file",
             "runId",
             "stderr",
-            "success"
+            "success",
+            "variableFiles"
         ]
+    );
+    assert_eq!(
+        result["variableFiles"],
+        json!([PathBuf::from(&fx.collection).join("local.env")])
     );
     assert_eq!(result["runId"], "test");
     assert_eq!(result["file"], file.as_str());

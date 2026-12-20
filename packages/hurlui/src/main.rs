@@ -23,6 +23,7 @@ mod model;
 mod results;
 mod workspace;
 
+use gpui_kit::component::TitleBar;
 use gpui_kit::{
     Action, App, AppContext, Bounds, KeyBinding, QuitMode, WindowBounds, WindowOptions, px, size,
 };
@@ -88,7 +89,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(800.), px(480.))),
                 app_id: Some("hurlui".into()),
-                ..Default::default()
+                window_decorations: Some(gpui_kit::WindowDecorations::Client),
+                #[cfg(target_os = "macos")]
+                titlebar: Some(gpui_kit::TitlebarOptions {
+                    traffic_light_position: Some(gpui_kit::point(px(12.), px(16.))),
+                    ..TitleBar::title_bar_options()
+                }),
+                #[cfg(target_os = "linux")]
+                window_background: gpui_kit::WindowBackgroundAppearance::Transparent,
+                ..TitleBar::window_options()
             };
             let window = gpui_kit::open_window(options, cx, move |window, cx| {
                 window.set_window_title("Hurl UI");

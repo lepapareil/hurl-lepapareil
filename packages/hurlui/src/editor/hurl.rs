@@ -220,6 +220,25 @@ pub struct FileIndex {
     spans: Vec<SourceSpan>,
 }
 
+pub fn single_braces(value: &str) -> bool {
+    value.match_indices('{').any(|(index, _)| {
+        if value[..index].ends_with(['{', '\\']) {
+            return false;
+        }
+        let tail = &value[index + 1..];
+        let Some(end) = tail.find(['{', '}']) else {
+            return false;
+        };
+        let name = tail[..end].trim();
+        tail[end..].starts_with('}')
+            && !tail[end..].starts_with("}}")
+            && !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+    })
+}
+
 pub struct Help {
     pub title: String,
     pub description: String,

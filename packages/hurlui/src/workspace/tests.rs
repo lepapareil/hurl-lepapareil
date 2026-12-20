@@ -71,6 +71,43 @@ fn visual_regression() -> anyhow::Result<()> {
         let ratio = changed as f64 / f64::from(width * height);
         println!("{name}: {changed} changed pixels ({ratio:.4})");
         assert!(ratio < 0.005, "{name}: see {}", output.display());
+        if theme == "light" {
+            let (left, right) = cx.update_window(handle.into(), |_, w, cx| {
+                w.click("sidebar", cx);
+                w.click("preferences", cx);
+                w.click("find-source", cx);
+                w.click("manage-variables", cx);
+                w.render_frame(cx);
+                let source = w.find(("tab", 2usize)).bounds().center();
+                let left = w.find(("tab", 1usize)).bounds();
+                let right = w.find(("tab", 0usize)).bounds();
+                w.pointer_move(source, None, cx);
+                w.pointer_down(source, MouseButton::Left, cx);
+                w.pointer_move(left.center(), Some(MouseButton::Left), cx);
+                w.render_frame(cx);
+                (left, right)
+            })?;
+            // Approaching one insertion slot from either tab must paint the same pixels.
+            let y = left.center().y;
+            let frame_pink = actual[(width / 2, 5)];
+            let mut markers = Vec::new();
+            for x in [left.right() - px(3.), right.left() + px(3.)] {
+                cx.update_window(handle.into(), |_, w, cx| {
+                    w.pointer_move(gpui_kit::point(x, y), Some(MouseButton::Left), cx);
+                    w.render_frame(cx);
+                })?;
+                let image = cx.capture_screenshot(handle.into())?;
+                let columns = (f32::from(left.right()) as u32..f32::from(right.left()) as u32)
+                    .filter(|&x| image[(x, f32::from(y) as u32)] == frame_pink)
+                    .collect::<Vec<_>>();
+                assert_eq!(columns.len(), 2);
+                markers.push(columns);
+            }
+            assert_eq!(markers[0], markers[1]);
+            cx.update_window(handle.into(), |_, w, cx| {
+                w.pointer_up(right.center(), MouseButton::Left, cx);
+            })?;
+        }
     }
     Ok(())
 }
@@ -229,8 +266,8 @@ fn autosave_and_undo_follow_the_file_across_views_and_reopened_tabs(cx: &mut Tes
         );
         w.click("undo", cx);
         assert_eq!(fs::read_to_string(&path).unwrap(), first);
-        w.click("close", cx);
-        w.click("close", cx);
+        w.click("close-tab", cx);
+        w.click("close-tab", cx);
         assert!(ui.read(cx).tabs.is_empty());
     })
     .unwrap();
@@ -474,24 +511,27 @@ fn assisted_file_keeps_the_linked_field_without_stealing_the_raw_caret(cx: &mut 
         w.render_frame(cx);
         let super::Document::File(code) = &ui.read(cx).tabs[0].document else { panic!() };
         let code = code.clone();
-        let raw = w.find("raw-editor").bounds();
+        let initial = w.find("raw-editor").bounds();
+        assert!(w.try_find("response-panel").is_none());
         w.click("layout", cx);
         w.render_frame(cx);
-        assert_eq!(w.find("raw-editor").bounds(), raw);
+        assert_eq!(w.find("raw-editor").bounds(), initial);
         w.click("layout", cx);
         w.render_frame(cx);
-        let short_width = raw.size.width;
         let editor = code.read(cx);
         let y = editor.row_bounds(3).unwrap().center().y;
         let start = source.find("status").unwrap();
         let at = |column| {
-            (0..short_width.as_f32() as usize).map(|x| point(raw.left()+px(x as f32), y))
+            (0..initial.size.width.as_f32() as usize).map(|x| point(initial.left()+px(x as f32), y))
                 .find(|p| matches!(editor.hit_test(*p).map(|h| h.area), Some(InputHitArea::Text {offset, ..}) if offset == start + column))
-                .unwrap() - raw.origin
+                .unwrap() - initial.origin
         };
         let clicks = [at(2), at(7), at(12)];
         w.click_at("raw-editor", clicks[0], cx);
         w.render_frame(cx);
+        let raw = w.find("raw-editor").bounds();
+        let short_width = raw.size.width;
+        assert!(short_width < initial.size.width);
         assert!(w.find("response-panel").bounds().left() >= w.find("assist-panel").bounds().right());
         w.click("layout", cx);
         w.render_frame(cx);
@@ -626,6 +666,7 @@ fn assisted_file_scrolls_and_protects_incomplete_edits(cx: &mut TestAppContext) 
             Some("Headers: missing name")
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), source);
+        assert_eq!(w.find("expand-file").disabled(), Some(true));
         w.input("X-Last", cx);
     })
     .unwrap();
@@ -765,10 +806,9 @@ fn restore_filtered_runner_tools_and_independent_tree_selection(cx: &mut TestApp
     }
     let mut settings = Settings::default();
     settings.collections.push(root.into());
-    settings.selected_variables.insert(
-        root.into(),
-        vec![dir.path().join("local.env").display().to_string()],
-    );
+    settings
+        .selected_variables
+        .push(dir.path().join("local.env").display().to_string());
     settings.save(dir.path()).unwrap();
     let (handle, ui) = mount(dir.path(), cx);
     cx.update_window(handle.into(), |_, w, cx| {
@@ -779,6 +819,7 @@ fn restore_filtered_runner_tools_and_independent_tree_selection(cx: &mut TestApp
         w.hover(("file", 0usize), cx);
         w.click(("options", 0usize), cx);
         w.click("manage-variables", cx);
+        w.hover(("rename-variable", 0usize), cx);
         w.click(("edit-variable", 0usize), cx);
         ui.read(cx)
             .tree_scroll
@@ -808,25 +849,22 @@ fn restore_filtered_runner_tools_and_independent_tree_selection(cx: &mut TestApp
         assert_eq!(selected.label(), Some("api-40.hurl"));
         assert!(selected.visible());
         assert_eq!(selected.selected(), Some(true));
-        assert_eq!(ui.tabs.len(), 7);
-        assert_eq!(ui.active, 6);
+        assert_eq!(ui.tabs.len(), 6);
+        assert_eq!(ui.active, 5);
         assert!(matches!(ui.tabs[0].document, super::Document::Runner));
         assert_eq!(ui.tabs[0].results.files.len(), 40);
         assert!(ui.tabs[0].results.reports.is_empty() && !ui.has_runs());
         assert!(matches!(ui.tabs[1].document, super::Document::Options(_)));
         assert!(matches!(
-            ui.tabs[2].document,
-            super::Document::VariableFiles
-        ));
-        assert!(matches!(
-            &ui.tabs[3].document,
+            &ui.tabs[2].document,
             super::Document::Environment { .. }
         ));
-        assert!(ui.tabs[3].path.ends_with("local.env"));
-        assert!(matches!(ui.tabs[4].document, super::Document::File(_)));
-        assert!(matches!(ui.tabs[5].document, super::Document::Search));
+        assert_eq!(ui.tabs[2].title, "Variable files");
+        assert!(ui.tabs[2].path.ends_with("local.env"));
+        assert!(matches!(ui.tabs[3].document, super::Document::File(_)));
+        assert!(matches!(ui.tabs[4].document, super::Document::Search));
         assert!(matches!(
-            ui.tabs[6].document,
+            ui.tabs[5].document,
             super::Document::Preferences { .. }
         ));
     })
@@ -1027,7 +1065,7 @@ fn explorer_scrollbar_drags_to_the_last_folder(cx: &mut TestAppContext) {
         w.render_frame(cx);
         let bounds = ui.read(cx).tree_scroll.viewport_bounds();
         assert_eq!(ui.read(cx).rows.len(), 101);
-        let thumb = point(bounds.right() + px(4.), bounds.top() + px(15.));
+        let thumb = point(bounds.right() - px(10.), bounds.top() + px(15.));
         let bottom = point(thumb.x, bounds.bottom() - px(2.));
         assert!(w.try_find(("file", 100usize)).is_none());
         w.pointer_move(thumb, None, cx);
@@ -1123,6 +1161,59 @@ fn only_chevrons_toggle_folders_and_files(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn new_tabs_open_on_the_left_and_arrows_reveal_each_neighbour(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 1..=8 {
+        fs::write(
+            dir.path().join(format!("collection-request-{i}.hurl")),
+            "GET https://example.org\n",
+        )
+        .unwrap();
+    }
+    let mut settings = Settings::default();
+    settings.collections.push(dir.path().display().to_string());
+    settings.save(dir.path()).unwrap();
+    let (handle, ui) = mount(dir.path(), cx);
+    for i in 1..=8usize {
+        cx.update_window(handle.into(), |_, w, cx| w.click(("file", i), cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let left = w.find("tab-left").bounds();
+        assert_eq!(w.find("tab-left").disabled(), Some(true));
+        for i in (0..8usize).rev() {
+            if i < 7 {
+                w.click("tab-right", cx);
+                w.render_frame(cx);
+            }
+            assert_eq!(w.find("tab-left").bounds(), left);
+            assert_eq!(w.find(("tab", i)).selected(), Some(true));
+            assert_eq!(w.find(("file", i + 1)).selected(), Some(true));
+            let tab = w.find(("tab-strip", i)).bounds();
+            assert!(tab.left() >= ui.read(cx).tab_scroll.bounds().left());
+            assert!(tab.right() <= left.left());
+        }
+        assert_eq!(w.find("tab-right").disabled(), Some(true));
+        w.click("tab-left", cx);
+        assert_eq!(w.find(("tab", 1usize)).selected(), Some(true));
+        w.click("preferences", cx);
+        w.render_frame(cx);
+        let new = w.find(("tab-strip", 8usize)).bounds();
+        assert!(new.left() >= ui.read(cx).tab_scroll.bounds().left());
+        assert!(new.right() < w.find(("tab-strip", 7usize)).bounds().left());
+        assert_eq!(w.find("tab-left").disabled(), Some(true));
+        for _ in 0..7 {
+            w.click("close-tab", cx);
+        }
+        w.render_frame(cx);
+        assert!(w.try_find("tab-left").is_none() && w.try_find("tab-right").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn drag_tabs_before_and_after_without_switching_documents(cx: &mut TestAppContext) {
     use gpui_kit::point;
     let dir = tempfile::tempdir().unwrap();
@@ -1145,7 +1236,7 @@ fn drag_tabs_before_and_after_without_switching_documents(cx: &mut TestAppContex
         let target = w.find(("tab", 2usize)).bounds();
         w.drag(
             source.center(),
-            point(target.right() - px(4.), target.center().y),
+            point(target.left() + px(4.), target.center().y),
             cx,
         );
         w.render_frame(cx);
@@ -1159,7 +1250,7 @@ fn drag_tabs_before_and_after_without_switching_documents(cx: &mut TestAppContex
         let target = w.find(("tab", 2usize)).bounds();
         w.drag(
             source.center(),
-            point(target.left() + px(4.), target.center().y),
+            point(target.right() - px(4.), target.center().y),
             cx,
         );
         w.render_frame(cx);
@@ -1172,12 +1263,28 @@ fn drag_tabs_before_and_after_without_switching_documents(cx: &mut TestAppContex
         let target = w.find(("tab", 0usize)).bounds();
         w.drag(
             source.center(),
-            point(target.left() + px(4.), target.center().y),
+            point(target.right() - px(4.), target.center().y),
             cx,
         );
         w.render_frame(cx);
         assert_eq!(ui.read(cx).active, 2);
         assert_eq!(w.find(("file", 1usize)).selected(), Some(true));
+        for (from, to) in [(0usize, 1usize), (1, 0)] {
+            let source = w.find(("tab", from)).bounds();
+            let target = w.find(("tab", to)).bounds();
+            let near_edge = if from > to {
+                target.left() + px(2.)
+            } else {
+                target.right() - px(2.)
+            };
+            w.drag(source.center(), point(near_edge, target.center().y), cx);
+            w.render_frame(cx);
+            assert!(matches!(
+                ui.read(cx).tabs[to].document,
+                super::Document::Runner
+            ));
+            assert_eq!(ui.read(cx).active, 2);
+        }
     })
     .unwrap();
     cx.run_until_parked();
@@ -1353,10 +1460,9 @@ fn rename_file_folder_and_root_keeps_tabs_and_environment(cx: &mut TestAppContex
     let root = root.to_str().unwrap();
     let mut settings = Settings::default();
     settings.collections.push(root.into());
-    settings.selected_variables.insert(
-        root.into(),
-        vec![Path::new(root).join("local.env").display().to_string()],
-    );
+    settings
+        .selected_variables
+        .push(Path::new(root).join("local.env").display().to_string());
     settings
         .expanded
         .insert(folder.to_str().unwrap().into(), true);
@@ -1413,7 +1519,7 @@ fn rename_file_folder_and_root_keeps_tabs_and_environment(cx: &mut TestAppContex
     let renamed = renamed.to_str().unwrap();
     assert_eq!(saved.collections, [renamed]);
     assert_eq!(
-        saved.selected_variables[renamed],
+        saved.selected_variables,
         [Path::new(renamed).join("local.env").display().to_string()]
     );
     assert_eq!(saved.open_tabs[0].root, renamed);
@@ -1509,6 +1615,60 @@ fn drag_folder_requires_saved_descendants(cx: &mut TestAppContext) {
         assert_eq!(ui.selected.as_ref().unwrap().path, ui.tabs[0].path);
         assert!(ui.settings.expanded[moved.to_str().unwrap()]);
     });
+}
+
+#[cfg(target_os = "linux")]
+#[gpui_kit::test]
+fn integrated_window_controls_protect_unsaved_edits(cx: &mut TestAppContext) {
+    use gpui_kit::component::WindowExt;
+    use gpui_kit::{Decorations, Tiling};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (handle, ui) = mount(dir.path(), cx);
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("close").is_none());
+    })
+    .unwrap();
+    cx.simulate_window_resize(handle.into(), size(px(800.), px(480.)));
+    cx.simulate_window_decorations_change(
+        handle.into(),
+        Decorations::Client {
+            tiling: Tiling::tiled(),
+        },
+    );
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let logo = w.find("about").bounds();
+        let controls = ["minimize", "maximize", "close"].map(|id| w.find(id).bounds());
+        assert!(
+            controls
+                .iter()
+                .all(|b| b.top() <= logo.top() && b.bottom() >= logo.bottom())
+        );
+        assert!(w.find("preferences").bounds().right() <= controls[0].left());
+        w.click("preferences", cx);
+        let super::Document::Preferences { options, .. } = &ui.read(cx).tabs[0].document else {
+            panic!()
+        };
+        options
+            .clone()
+            .update(cx, |s, cx| s.replace_all("--not-an-option", w, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.click("close", cx);
+        assert!(w.has_active_dialog(cx));
+        w.click("cancel", cx);
+    })
+    .unwrap();
+    advance(cx, 350);
+    cx.update_window(handle.into(), |_, w, cx| {
+        assert!(!w.has_active_dialog(cx));
+        assert!(ui.read(cx).tabs[0].dirty.get());
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -1608,7 +1768,7 @@ fn preferences_survive_restart(cx: &mut TestAppContext) {
     .unwrap();
     cx.update_window(handle.into(), |_, w, cx| {
         w.render_frame(cx);
-        w.click("close", cx);
+        w.click("close-tab", cx);
         assert!(w.find("welcome-open").visible());
     })
     .unwrap();
@@ -2426,10 +2586,8 @@ fn manage_external_variable_file_and_preserve_its_secrets(cx: &mut TestAppContex
     use hurlui_core::store;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("api");
-    let child = root.join("private");
-    fs::create_dir_all(&child).unwrap();
+    fs::create_dir_all(&root).unwrap();
     let root = root.to_str().unwrap();
-    let child = child.to_str().unwrap();
     let external = dir.path().to_str().unwrap();
     let file = dir.path().join("test.env");
     let moved = Path::new(root).join("moved.env");
@@ -2444,11 +2602,11 @@ fn manage_external_variable_file_and_preserve_its_secrets(cx: &mut TestAppContex
         assert!(w.has_active_dialog(cx));
         w.click("variable-name", cx);
         w.input("test", cx);
-        for (field, value) in [("variable-location", external), ("private-folder", child)] {
-            w.click(field, cx);
-            w.press("secondary-a", cx);
-            w.input(value, cx);
-        }
+        assert!(w.try_find("private-folder").is_none());
+        assert_eq!(w.find("variable-location").value(), Some(root));
+        w.click("variable-location", cx);
+        w.press("secondary-a", cx);
+        w.input(external, cx);
         w.click("ok", cx);
     })
     .unwrap();
@@ -2457,7 +2615,7 @@ fn manage_external_variable_file_and_preserve_its_secrets(cx: &mut TestAppContex
     cx.update_window(handle.into(), |_, w, cx| {
         assert_eq!(
             ui.read(cx).settings.variable_files[file.to_str().unwrap()].as_deref(),
-            Some(child)
+            Some(external)
         );
         w.click(("secret", 0usize), cx);
         w.click(("value", 0usize), cx);
@@ -2479,23 +2637,56 @@ fn manage_external_variable_file_and_preserve_its_secrets(cx: &mut TestAppContex
         w.render_frame(cx);
         assert_eq!(w.find(("name", 0usize)).value(), Some("token"));
         w.click("manage-variables", cx);
-        w.click(("variable-scope", 0usize), cx);
-        w.click("global-variables", cx);
-        w.click("ok", cx);
+        w.render_frame(cx);
+        assert!(
+            w.find("manage-variables").bounds().right()
+                <= w.find("select-variables").bounds().left()
+        );
+        let name = w.find(("rename-variable", 0usize));
+        let location = w.find(("move-variable", 0usize));
+        let scope = w.find(("scope-private", 0usize));
+        let global = w.find(("scope-global", 0usize));
+        assert_eq!(name.label(), Some("test.env"));
+        assert_eq!(location.label(), Some(external));
+        assert_eq!(scope.label(), Some("Private"));
+        assert_eq!(global.label(), Some("Global"));
+        assert_eq!(scope.selected(), Some(true));
+        assert_eq!(global.selected(), Some(false));
+        assert!(scope.bounds().right() <= global.bounds().left());
+        assert!(global.bounds().right() < w.find(("copy-variable", 0usize)).bounds().left());
+        assert!(name.bounds().right() < location.bounds().left());
+        assert!(location.bounds().right() < scope.bounds().left());
+        w.click(("scope-global", 0usize), cx);
+        w.render_frame(cx);
+        assert!(!w.has_active_dialog(cx));
+        assert_eq!(w.find(("scope-global", 0usize)).selected(), Some(true));
+        assert_eq!(w.find(("scope-private", 0usize)).selected(), Some(false));
+        w.click(("scope-global", 0usize), cx);
     })
     .unwrap();
     advance(cx, 350);
     cx.update_window(handle.into(), |_, w, cx| {
         assert!(ui.read(cx).settings.variable_files[file.to_str().unwrap()].is_none());
+        assert_eq!(w.find(("scope-global", 0usize)).selected(), Some(true));
         w.click("select-variables", cx);
         w.click(gpui_kit::SharedString::from(file.display().to_string()), cx);
         w.press("escape", cx);
+        w.click(("rename-variable", 0usize), cx);
+        w.click("variable-name", cx);
+        assert!(w.try_find("variable-location").is_none());
+        w.press("secondary-a", cx);
+        w.input("moved.env", cx);
+        w.click("ok", cx);
+    })
+    .unwrap();
+    advance(cx, 350);
+    assert!(dir.path().join("moved.env").is_file());
+    cx.update_window(handle.into(), |_, w, cx| {
         w.click(("move-variable", 0usize), cx);
-        for (field, value) in [("variable-name", "moved.env"), ("variable-location", root)] {
-            w.click(field, cx);
-            w.press("secondary-a", cx);
-            w.input(value, cx);
-        }
+        w.click("variable-location", cx);
+        assert!(w.try_find("variable-name").is_none());
+        w.press("secondary-a", cx);
+        w.input(root, cx);
         w.click("ok", cx);
     })
     .unwrap();
@@ -2508,11 +2699,9 @@ fn manage_external_variable_file_and_preserve_its_secrets(cx: &mut TestAppContex
         "private-example"
     );
     let saved = Settings::load(dir.path()).unwrap();
-    assert_eq!(
-        saved.selected_variables[root],
-        [moved.display().to_string()]
-    );
-    assert_eq!(saved.open_tabs[1].path, moved.to_str().unwrap());
+    assert_eq!(saved.selected_variables, [moved.display().to_string()]);
+    assert_eq!(saved.open_tabs.len(), 1);
+    assert_eq!(saved.open_tabs[0].path, moved.to_str().unwrap());
     cx.update_window(handle.into(), |_, w, cx| {
         w.click(("remove-variable", 0usize), cx);
         w.click("ok", cx);
@@ -2554,6 +2743,7 @@ fn filter_variables_and_reject_duplicate_names(cx: &mut TestAppContext) {
     let env = dir.path().join("local.env");
     let source = "host=localhost\nport=1234\n";
     fs::write(&env, source).unwrap();
+    fs::write(dir.path().join("other.env"), "name=other\n").unwrap();
     let root = dir.path().to_str().unwrap();
     let mut settings = Settings::default();
     settings.collections.push(root.into());
@@ -2563,6 +2753,33 @@ fn filter_variables_and_reject_duplicate_names(cx: &mut TestAppContext) {
         w.render_frame(cx);
         w.click(("file", 0usize), cx);
         w.click("manage-variables", cx);
+        w.render_frame(cx);
+        assert!(
+            w.try_find(("edit-variable", 0usize))
+                .is_none_or(|button| !button.visible())
+        );
+        w.hover(("rename-variable", 0usize), cx);
+        w.render_frame(cx);
+        assert!(w.find(("edit-variable", 0usize)).visible());
+        w.click(("edit-variable", 0usize), cx);
+        w.render_frame(cx);
+        assert_eq!(ui.read(cx).tabs.len(), 2);
+        assert!(
+            w.find(("scope-global", 0usize)).bounds().right()
+                < w.find("variable-filter").bounds().left()
+        );
+        w.click("layout", cx);
+        w.render_frame(cx);
+        assert!(
+            w.find(("scope-global", 0usize)).bounds().bottom()
+                < w.find("variable-filter").bounds().top()
+        );
+        w.hover(("rename-variable", 1usize), cx);
+        w.click(("edit-variable", 1usize), cx);
+        w.render_frame(cx);
+        assert_eq!(ui.read(cx).tabs.len(), 2);
+        assert_eq!(w.find(("value", 0usize)).value(), Some("other"));
+        w.hover(("rename-variable", 0usize), cx);
         w.click(("edit-variable", 0usize), cx);
         w.click("variable-filter", cx);
         w.input("PORT", cx);
@@ -2582,6 +2799,17 @@ fn filter_variables_and_reject_duplicate_names(cx: &mut TestAppContext) {
     })
     .unwrap();
     advance(cx, 300);
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.hover(("rename-variable", 1usize), cx);
+        w.click(("edit-variable", 1usize), cx);
+        w.render_frame(cx);
+        assert_eq!(w.find(("name", 2usize)).value(), Some("host"));
+        assert_eq!(
+            ui.read(cx).tabs[ui.read(cx).active].path,
+            env.to_str().unwrap()
+        );
+    })
+    .unwrap();
     cx.read(|cx| {
         let ui = ui.read(cx);
         assert_eq!(
@@ -2608,6 +2836,7 @@ fn switching_a_variable_to_secret_removes_it_from_the_collection(cx: &mut TestAp
         w.render_frame(cx);
         w.click(("file", 0usize), cx);
         w.click("manage-variables", cx);
+        w.hover(("rename-variable", 0usize), cx);
         w.click(("edit-variable", 0usize), cx);
         assert_eq!(w.find(("name", 0usize)).value(), Some("token"));
         w.click(("secret", 0usize), cx);
@@ -2834,10 +3063,13 @@ fn stop_only_one_tab_and_inspect_the_other_after_reindexing(cx: &mut TestAppCont
         assert_eq!(ui.read(cx).active, 1);
         w.click("stop", cx);
         w.click(("tab", 0usize), cx);
-        w.click("close", cx);
+        w.click("close-tab", cx);
+        assert!(!Workspace::should_close(ui.clone(), w, cx));
+        w.click("cancel", cx);
+        assert!(!ui.read(cx).quitting);
     })
     .unwrap();
-    cx.run_until_parked();
+    advance(cx, 350);
     http.join().unwrap();
     cx.update_window(handle.into(), |_, w, cx| {
         w.render_frame(cx);
@@ -2863,7 +3095,7 @@ fn stop_only_one_tab_and_inspect_the_other_after_reindexing(cx: &mut TestAppCont
         w.click(("response", 2usize), cx);
         let output = ui.read(cx).tabs[1].results.output.as_ref().unwrap();
         assert_eq!(output.read(cx).value().as_ref(), r#"{"path":"/one"}"#);
-        w.click("close", cx);
+        w.click("close-tab", cx);
     })
     .unwrap();
 }
@@ -3204,6 +3436,7 @@ fn folder_run_uses_filtered_files_regardless_of_view_and_keeps_chained_requests(
         let results = &ui.read(cx).tabs[0].results;
         assert_eq!(results.files, ["users/list.hurl"]);
         assert_eq!(results.passed, 1);
+        assert_eq!(results.test_status(), Some((true, "2 tests passed".into())));
     });
 }
 
@@ -3475,7 +3708,7 @@ fn run_hovered_folder_and_inspect_all_files(cx: &mut TestAppContext) {
             format!("http://{address}/first")
         );
         assert!(!ui.read(cx).has_runs());
-        w.click("close", cx);
+        w.click("close-tab", cx);
         w.hover(("file", 1usize), cx);
         w.click(("runner", 1usize), cx);
         w.render_frame(cx);
@@ -3555,7 +3788,7 @@ fn run_hovered_folder_and_inspect_all_files(cx: &mut TestAppContext) {
         w.click(("folder-open", 1usize), cx);
         assert_eq!(ui.read(cx).active, 1);
         assert_eq!(ui.read(cx).tabs.len(), 2);
-        w.click("close", cx);
+        w.click("close-tab", cx);
         w.click(("folder-method", 1usize), cx);
         assert_eq!(w.find("result-banner").label(), Some("Passed"));
         assert_eq!(w.find(("response", 4usize)).selected(), Some(true));
@@ -3896,6 +4129,21 @@ fn assisted_file_links_failed_test_to_source_without_opening_a_tab(cx: &mut Test
         );
         assert!(w.find("assist-panel").visible());
         assert_eq!(w.find(("response", 4usize)).selected(), Some(true));
+        let code = code.clone();
+        let width = w.find("raw-editor").bounds().size.width;
+        w.click("expand-file", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("assist-panel").is_none());
+        assert!(w.try_find("response-panel").is_none());
+        assert!(w.find("raw-editor").bounds().size.width > width);
+        assert!(code.read(cx).focus_handle(cx).is_focused(w));
+        assert_eq!(ui.read(cx).tabs.len(), 1);
+        assert!(ui.read(cx).tabs[0].results.linked_test.is_none());
+        w.press("end", cx);
+        w.render_frame(cx);
+        assert!(w.find("assist-panel").visible());
+        assert!(w.find("response-panel").visible());
+        assert_eq!(w.find(("response", 4usize)).selected(), Some(true));
     })
     .unwrap();
     assert_eq!(fs::read_to_string(file).unwrap(), source);
@@ -4034,6 +4282,98 @@ fn failed_request_shows_console_tail_and_links_tests_to_assertions(cx: &mut Test
 }
 
 #[gpui_kit::test]
+fn variable_badges_follow_scope_and_open_the_matching_editor(cx: &mut TestAppContext) {
+    use gpui_kit::component::WindowExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap();
+    let api = dir.path().join("api");
+    fs::create_dir(&api).unwrap();
+    let file = api.join("a.hurl");
+    fs::write(&file, "GET https://example.org\nX-Mode: {mode}\n").unwrap();
+    fs::write(dir.path().join("b.hurl"), "GET https://other.example\n").unwrap();
+    let private = api.join("private.env").display().to_string();
+    fs::write(&private, "mode=local\n").unwrap();
+    let mut settings = Settings::default();
+    settings.collections.push(root.into());
+    settings.show_requests = true;
+    settings.expanded.insert(api.display().to_string(), true);
+    settings.expanded.insert(file.display().to_string(), true);
+    settings
+        .variable_files
+        .insert(private.clone(), Some(api.display().to_string()));
+    settings.selected_variables.push(private.clone());
+    settings.save(dir.path()).unwrap();
+    let (handle, ui) = mount(dir.path(), cx);
+    for row in [0usize, 2, 3, 4] {
+        cx.update_window(handle.into(), |_, w, cx| w.click(("file", row), cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(ui.read(cx).tabs.len(), 4);
+        for i in 0usize..3 {
+            assert!(w.find(("tab-variables", i)).visible());
+            assert!(w.try_find(("tab-braces", i)).is_none());
+        }
+        assert!(w.try_find(("tab-variables", 3usize)).is_none());
+        assert_eq!(
+            w.find("select-variables").label(),
+            Some("no variable files")
+        );
+        w.click(("tab-variables", 0usize), cx);
+        assert_eq!(
+            w.find(("open-tab-variable", 0usize)).label(),
+            Some("1. private.env")
+        );
+        w.click(("open-tab-variable", 0usize), cx);
+        w.render_frame(cx);
+        assert_eq!(ui.read(cx).tabs[ui.read(cx).active].path, private);
+        assert!(w.try_find(("open-tab-variable", 0usize)).is_none());
+        assert!(w.try_find(("tab-variables", 4usize)).is_none());
+        w.click(("scope-global", 0usize), cx);
+        w.render_frame(cx);
+        assert!(w.find(("tab-variables", 3usize)).visible());
+        w.click(("scope-private", 0usize), cx);
+        w.render_frame(cx);
+        assert!(!w.has_active_dialog(cx));
+        assert!(w.try_find(("tab-variables", 3usize)).is_none());
+        assert_eq!(
+            Settings::load(dir.path()).unwrap().variable_files[&private],
+            Some(api.display().to_string())
+        );
+        w.click(("tab", 0usize), cx);
+        assert_eq!(w.find("select-variables").label(), Some("private.env"));
+        w.click("filter", cx);
+        w.input("b.hurl", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find(("tab-variables", 0usize)).is_none());
+        assert!(w.find(("tab-variables", 1usize)).visible());
+        w.click(("tab", 2usize), cx);
+        w.click(("section", 1usize), cx);
+        assert_eq!(w.find(("value", 0usize)).value(), Some("{mode}"));
+        assert!(w.find(("header-braces", 0usize)).visible());
+        assert!(
+            w.find(("header-braces", 0usize))
+                .label()
+                .unwrap()
+                .contains("{{name}}")
+        );
+        w.click(("value", 0usize), cx);
+        w.press("secondary-a", cx);
+        w.input("{{mode}}", cx);
+        w.render_frame(cx);
+        assert!(w.try_find(("header-braces", 0usize)).is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn send_with_variable_files_and_inspect_response(cx: &mut TestAppContext) {
     if hurlui_core::runner::locate("hurl", "").is_none() {
         eprintln!("hurl not found: skipping HTTP test");
@@ -4045,7 +4385,7 @@ fn send_with_variable_files_and_inspect_response(cx: &mut TestAppContext) {
     let file = dir.path().join("test.hurl");
     fs::write(
         dir.path().join("base.env"),
-        "base=http://127.0.0.1:1\nmode=fast\n",
+        "base=http://127.0.0.1:1\nmode=fast\nclient=test-ui\nunused=unused-value\n",
     )
     .unwrap();
     fs::write(
@@ -4055,11 +4395,14 @@ fn send_with_variable_files_and_inspect_response(cx: &mut TestAppContext) {
     .unwrap();
     fs::write(
         &file,
-        "POST {{base}}/ping?mode={{mode}}\nX-Client: test-ui\n[Cookies]\nlang: fr\n{\"id\":42}\nHTTP 200\n[Asserts]\njsonpath \"$.ok\" == true\n",
+        "POST {{base}}/ping?mode={{mode}}\nX-Client: {{client}}\nX-Literal: {unused}\n[Cookies]\nlang: fr\n{\"id\":42}\nHTTP 200\n[Asserts]\njsonpath \"$.ok\" == true\n",
     )
     .unwrap();
     let mut settings = Settings::default();
     settings.collections.push(root.clone());
+    settings
+        .variable_files
+        .insert(dir.path().join("local.env").display().to_string(), None);
     settings.show_requests = true;
     settings.save(dir.path()).unwrap();
     let (handle, ui) = mount(dir.path(), cx);
@@ -4093,6 +4436,10 @@ fn send_with_variable_files_and_inspect_response(cx: &mut TestAppContext) {
     });
     cx.update_window(handle.into(), |_, w, cx| {
         w.render_frame(cx);
+        assert_eq!(
+            w.find("select-variables").label(),
+            Some("no variable files")
+        );
         w.click("select-variables", cx);
         for name in ["base.env", "local.env"] {
             w.click(
@@ -4125,6 +4472,21 @@ fn send_with_variable_files_and_inspect_response(cx: &mut TestAppContext) {
         ));
         assert_eq!(w.find("result-response").selected(), Some(true));
         assert_eq!(w.find(("response", 1usize)).selected(), Some(true));
+        w.click("select-variables", cx);
+        w.click("clear-variables", cx);
+        w.render_frame(cx);
+        assert_eq!(
+            w.find("select-variables").label(),
+            Some("no variable files")
+        );
+        assert!(
+            Settings::load(dir.path())
+                .unwrap()
+                .selected_variables
+                .is_empty()
+        );
+        assert!(w.try_find(("tab-variables", 0usize)).is_none());
+        fs::write(dir.path().join("base.env"), "mode=changed\n").unwrap();
         let output = |cx: &gpui_kit::App| {
             ui.read(cx).tabs[0]
                 .results
@@ -4141,7 +4503,37 @@ fn send_with_variable_files_and_inspect_response(cx: &mut TestAppContext) {
         assert!(sent.starts_with("POST http://127.0.0.1:"));
         assert!(sent.contains("/ping?mode=fast") && sent.contains("Host: "));
         assert!(sent.contains("X-Client: test-ui") && sent.contains("lang=fr"));
+        assert!(sent.contains("X-Literal: {unused}"));
         assert!(sent.contains(r#"{"id":42}"#) && !sent.contains("Set-Cookie:"));
+        assert_eq!(w.find("request-raw").selected(), Some(true));
+        w.click("request-variables", cx);
+        let variables = output(cx);
+        assert!(
+            w.find(("result-variable", 0usize))
+                .label()
+                .unwrap()
+                .ends_with("base.env")
+        );
+        assert!(
+            w.find(("result-variable", 1usize))
+                .label()
+                .unwrap()
+                .ends_with("local.env")
+        );
+        assert_eq!(
+            w.find(("result-variable-scope", 0usize)).label(),
+            Some("Private")
+        );
+        assert!(variables.contains("base = http://127.0.0.1:"));
+        assert!(variables.contains("mode = fast"));
+        assert!(variables.contains("client = test-ui"));
+        assert_eq!(
+            w.find(("result-variable-scope", 1usize)).label(),
+            Some("Global")
+        );
+        assert!(!variables.contains("unused") && !variables.contains("changed"));
+        w.click("request-raw", cx);
+        assert_eq!(output(cx), sent);
         w.click("result-response", cx);
         w.click(("response", 0usize), cx);
         let raw = output(cx);
@@ -4176,6 +4568,16 @@ fn send_with_variable_files_and_inspect_response(cx: &mut TestAppContext) {
             output.contains("PASS") && output.contains("$.ok"),
             "{output}"
         );
+        w.click("result-request", cx);
+        w.click("request-variables", cx);
+        w.click(("result-variable", 1usize), cx);
+        w.render_frame(cx);
+        assert!(
+            ui.read(cx).tabs[ui.read(cx).active]
+                .path
+                .ends_with("local.env")
+        );
+        assert_eq!(w.find(("name", 0usize)).value(), Some("base"));
     })
     .unwrap();
 }
@@ -4260,6 +4662,26 @@ fn restore_last_run_per_tab_without_replay(cx: &mut TestAppContext) {
     fs::write(root.join("c.hurl"), "GET https://example.org/new\n").unwrap();
     let (next, restored) = mount(dir.path(), cx);
     cx.update_window(next.into(), |_, w, cx| {
+        w.render_frame(cx);
+        for (i, hint) in ["1 test passed", "1 test passed", "1 test failed"]
+            .into_iter()
+            .enumerate()
+        {
+            let status = w.find(("tab-status", i));
+            assert_eq!(status.label(), Some(hint));
+            let title = w.find(("tab-title", i)).bounds();
+            let dot = status.bounds();
+            assert!((px(0.)..=px(6.)).contains(&(dot.left() - title.right())));
+            assert!((dot.center().y - title.center().y).abs() <= px(1.));
+            if i == restored.read(cx).active {
+                let tab = w.find(("tab-strip", i)).bounds();
+                let close = w.find("close-tab").bounds();
+                assert!(close.left() > dot.right());
+                for inset in [close.top() - tab.top(), tab.right() - close.right()] {
+                    assert!((px(1.)..=px(4.)).contains(&inset), "{tab:?}, {close:?}");
+                }
+            }
+        }
         let ui = restored.read(cx);
         assert!(ui.error.is_none(), "{:?}", ui.error);
         assert!(!ui.has_runs());

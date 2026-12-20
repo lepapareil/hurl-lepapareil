@@ -1,5 +1,5 @@
 use super::{Cx, Form, Results, TREE_INDENT, Workspace, editor, longest_line};
-use gpui_kit::base::TestSupportExt;
+use gpui_kit::base::{ResizeHandleState, TestSupportExt};
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::resizable::{
     ResizablePanelGroup, ResizableState, h_resizable, resize_handle_appearance, v_resizable,
@@ -11,6 +11,7 @@ use std::rc::Rc;
 #[derive(Clone, Copy)]
 pub(super) enum Fit {
     Sidebar,
+    Variables,
     File { preferred: Pixels, width: Pixels },
     Content { min_height: Pixels },
 }
@@ -19,6 +20,25 @@ impl Fit {
     fn size(self, ui: &Workspace, vertical: bool, current: Pixels, w: &Window, cx: &App) -> Pixels {
         let min_height = match self {
             Self::Sidebar => return tree_width(ui, w, cx).ceil(),
+            Self::Variables => {
+                let files = ui.variable_files();
+                if vertical {
+                    return px(92.) + px(35.) * files.len();
+                }
+                let width =
+                    |s: &str| text_width(s, w.rem_size() * 0.875, FontWeight::NORMAL, w, cx);
+                let mut name = px(0.);
+                let mut path = px(0.);
+                for file in files.keys() {
+                    name = name.max(width(super::basename(file)) + px(24.));
+                    if let Some(parent) = std::path::Path::new(file).parent() {
+                        path = path.max(width(&parent.to_string_lossy()));
+                    }
+                }
+                // Name takes 29%; Path shares the rest with Scope, Actions and gaps.
+                return px(40.)
+                    + (name / 0.29).max((path + super::variables::SCOPE_WIDTH + px(84.)) / 0.71);
+            }
             Self::File { width, .. } => return width,
             Self::Content { min_height } => min_height,
         };
@@ -78,7 +98,12 @@ pub(super) fn split(
     group
         .with_state(&state)
         .with_handle_appearance(Rc::new(move |handle, w, cx| {
-            let line = appearance(handle, w, cx)?;
+            // The sidebar draws its own divider with an opening at the selected row.
+            let line = if matches!(fit, Fit::Sidebar) && handle.state() == ResizeHandleState::Idle {
+                None
+            } else {
+                appearance(handle, w, cx)
+            };
             let workspace = workspace.clone();
             let state = state.clone();
             Some(
@@ -90,7 +115,7 @@ pub(super) fn split(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(line)
+                    .children(line)
                     .on_click(move |event: &ClickEvent, w, cx| {
                         if event.click_count() != 2 {
                             return;

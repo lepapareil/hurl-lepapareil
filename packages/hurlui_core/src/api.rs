@@ -20,8 +20,8 @@
 use notify::RecommendedWatcher;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
+use std::collections::HashMap;
 use std::collections::hash_map::Entry as MapEntry;
-use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -82,7 +82,7 @@ impl Ctx {
                 Some(env) if !env.is_empty() => store::secrets(&config, &req.collection, env),
                 _ => vec![],
             };
-            let mut public = HashSet::new();
+            let mut public = HashMap::new();
             if !req.variable_files.is_empty() {
                 store::check_secrets(&config)?;
                 for path in &req.variable_files {
@@ -94,12 +94,12 @@ impl Ctx {
                                 value: variable.value,
                             });
                         } else {
-                            public.insert(variable.name);
+                            public.insert(variable.name, variable.value);
                         }
                     }
                 }
             }
-            runner::execute(&cancel, &secrets, &public, &req)
+            runner::execute(&cancel, &secrets, Some(public), &req)
         }
     }
 

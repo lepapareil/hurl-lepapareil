@@ -18,11 +18,13 @@
 //! Runs the `hurl` binary installed on the machine and turns its JSON report
 //! into a result usable by the GUI.
 
+mod variables;
+
 use base64::Engine;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::hash_map::RandomState;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::hash::BuildHasher;
 use std::io::{ErrorKind, Read, Write};
@@ -598,17 +600,16 @@ fn arguments(
     Ok(args)
 }
 
-fn captures_secret(source: &str, req: &RunRequest) -> bool {
-    source.contains("redact")
-        && crate::hurlfile::parse(source).iter().any(|entry| {
-            req.from_entry
-                .is_none_or(|start| entry.index >= start as usize)
-                && req.to_entry.is_none_or(|end| entry.index <= end as usize)
-                && entry
-                    .captures
-                    .iter()
-                    .any(|kv| kv.value.trim_end().ends_with("redact"))
-        })
+fn captures_secret(entries: &[crate::hurlfile::Entry], req: &RunRequest) -> bool {
+    entries.iter().any(|entry| {
+        req.from_entry
+            .is_none_or(|start| entry.index >= start as usize)
+            && req.to_entry.is_none_or(|end| entry.index <= end as usize)
+            && entry
+                .captures
+                .iter()
+                .any(|kv| kv.value.trim_end().ends_with("redact"))
+    })
 }
 
 // Hurl masks report fields, but its separate body files contain the original bytes.
@@ -616,22 +617,26 @@ fn captures_secret(source: &str, req: &RunRequest) -> bool {
 #[derive(Default)]
 struct Redaction {
     values: Vec<String>,
+    secret_names: Vec<String>,
+    unknown_secrets: bool,
     hide_bodies: bool,
 }
 
 impl Redaction {
     fn new(secrets: &[KeyValue], args: &[String], redacted_capture: bool) -> Result<Self, String> {
         let mut values: Vec<_> = secrets.iter().map(|s| s.value.clone()).collect();
+        let mut secret_names = Vec::new();
         for (key, value) in std::env::vars_os() {
-            if key.to_str().is_some_and(|k| k.starts_with("HURL_SECRET_"))
+            if let Some(name) = key.to_str().and_then(|k| k.strip_prefix("HURL_SECRET_"))
                 && let Ok(value) = value.into_string()
             {
+                secret_names.push(name.to_owned());
                 values.push(value);
             }
         }
         let secret = options::cli("secret")?;
         let file = options::cli("secrets_file")?;
-        let mut hide_bodies = redacted_capture;
+        let mut unknown_secrets = false;
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             let (name, inline) = arg
@@ -639,10 +644,16 @@ impl Redaction {
                 .map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
             if name == secret {
                 if let Some(value) = inline.or_else(|| args.next().map(String::as_str)) {
-                    values.push(value.split_once('=').map_or(value, |(_, v)| v).to_owned());
+                    let value = if let Some((name, value)) = value.split_once('=') {
+                        secret_names.push(name.to_owned());
+                        value
+                    } else {
+                        value
+                    };
+                    values.push(value.to_owned());
                 }
             } else if name == file {
-                hide_bodies = true;
+                unknown_secrets = true;
             }
         }
         let config = std::env::var_os("XDG_CONFIG_HOME")
@@ -651,12 +662,12 @@ impl Redaction {
         if let Some(dir) = config {
             match fs::read_to_string(dir.join("hurl/config")) {
                 Ok(text) => {
-                    hide_bodies |= text
+                    unknown_secrets |= text
                         .lines()
                         .any(|line| line.trim_start().starts_with(&secret));
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(_) => hide_bodies = true,
+                Err(_) => unknown_secrets = true,
             }
         }
         values.retain(|s| !s.is_empty());
@@ -671,7 +682,9 @@ impl Redaction {
         values.extend(escaped);
         Ok(Self {
             values,
-            hide_bodies,
+            secret_names,
+            unknown_secrets,
+            hide_bodies: redacted_capture || unknown_secrets,
         })
     }
 
@@ -1185,13 +1198,13 @@ fn read_pipe<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHand
 }
 
 pub fn run(runs: &Runs, secrets: &[KeyValue], req: &RunRequest) -> Result<Value, String> {
-    execute(&runs.register(&req.run_id), secrets, &HashSet::new(), req)
+    execute(&runs.register(&req.run_id), secrets, None, req)
 }
 
 pub(crate) fn execute(
     cancel: &Registration,
     secrets: &[KeyValue],
-    public: &HashSet<String>,
+    public: Option<HashMap<String, String>>,
     req: &RunRequest,
 ) -> Result<Value, String> {
     let hurl = locate("hurl", &req.hurl_path).ok_or_else(|| {
@@ -1205,7 +1218,8 @@ pub(crate) fn execute(
     let report_dir = run_dir()?;
     let report_dir = report_dir.path();
 
-    let redacted_capture = captures_secret(&source, req);
+    let requests = crate::hurlfile::parse(&source);
+    let redacted_capture = captures_secret(&requests, req);
     let args = arguments(req, report_dir, redacted_capture)?;
     let mut redaction = Redaction::new(secrets, &args, redacted_capture)?;
     let mut cmd = command(&hurl);
@@ -1222,9 +1236,15 @@ pub(crate) fn execute(
     // Secrets go through the environment: they do not show up in the process
     // list and Hurl redacts them from its logs and reports.
     // Hurl applies secrets last. Keep shadowed values in Redaction, not in the child.
-    for s in secrets.iter().filter(|s| !public.contains(&s.name)) {
+    for s in secrets.iter().filter(|s| {
+        !public
+            .as_ref()
+            .is_some_and(|vars| vars.contains_key(&s.name))
+    }) {
         cmd.env(format!("HURL_SECRET_{}", s.name), &s.value);
+        redaction.secret_names.push(s.name.clone());
     }
+    let variables = variables::Inputs::new(req, &args, public, &redaction)?;
     let started = Instant::now();
     let mut cancelled = cancel.flag.load(Ordering::SeqCst);
     let (status, mut stderr) = if cancelled {
@@ -1277,7 +1297,7 @@ pub(crate) fn execute(
     }
     redaction.mask(&mut errors);
     let exit_code = status.and_then(|s| s.code());
-    let (success, entries) = match report {
+    let (success, mut entries) = match report {
         Some((success, entries)) => (success && !cancelled, entries),
         None => (exit_code == Some(0) && !cancelled, json!([])),
     };
@@ -1295,6 +1315,8 @@ pub(crate) fn execute(
     result.insert("cancelled".into(), Value::Bool(cancelled));
     result.insert("durationMs".into(), Value::from(duration));
     result.insert("success".into(), Value::Bool(success));
+    let files = variables.record(&requests, &mut entries, &redaction);
+    result.insert("variableFiles".into(), files);
     result.insert("entries".into(), entries);
     result.insert("errors".into(), Value::String(errors));
     result.insert("stderr".into(), Value::String(stderr));

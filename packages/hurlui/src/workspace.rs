@@ -16,16 +16,17 @@ use gpui_kit::component::dialog::DialogEntrance;
 use gpui_kit::component::input::InputEvent;
 use gpui_kit::component::{Theme, ThemeMode, WindowExt};
 use gpui_kit::{
-    App, AppContext, ClipboardItem, Context, FocusHandle, PathPromptOptions, Pixels, Point,
+    App, AppContext, ClipboardItem, Context, Entity, FocusHandle, PathPromptOptions, Pixels, Point,
     ScrollHandle, ScrollStrategy, Task, UniformListScrollHandle, Window, actions, rgb,
 };
 use hurlui_core::collection::{self, Collection};
 use hurlui_core::hurlfile::{self, Entry};
 use hurlui_core::{Ctx, options, runner};
 use serde_json::json;
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 actions!(
@@ -54,6 +55,7 @@ struct Tab {
     title: String,
     document: Document,
     assist: Option<Box<assist::Assist>>,
+    hide_response: bool,
     file_index: OnceCell<editor::FileIndex>,
     line_width: OnceCell<Pixels>,
     original: String,
@@ -152,6 +154,7 @@ struct ActiveFile {
 struct Running {
     active: HashMap<usize, ActiveFile>,
     queue: VecDeque<(usize, runner::RunRequest)>,
+    variable_scopes: HashMap<String, &'static str>,
     limit: usize,
     started: std::time::Instant,
     stopping: bool,
@@ -189,6 +192,8 @@ pub struct Workspace {
     edits: HashMap<edits::Key, edits::History>,
     restoring: bool,
     tab_scroll: ScrollHandle,
+    tab_overflow: Rc<Cell<bool>>,
+    dragged_tab: Option<Dirty>,
     active: usize,
     sidebar: bool,
     prompt: Option<Prompt>,
@@ -280,6 +285,8 @@ impl Workspace {
             edits: HashMap::new(),
             restoring: false,
             tab_scroll: ScrollHandle::new(),
+            tab_overflow: Rc::default(),
+            dragged_tab: None,
             active: 0,
             sidebar: true,
             prompt: None,
@@ -319,52 +326,54 @@ impl Workspace {
         ui.refresh_rows(cx);
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
-            let Some(ui) = weak.upgrade() else {
-                return true;
-            };
-            if ui.read(cx).quitting {
-                return false;
-            }
-            ui.update(cx, |ui, cx| {
-                for index in 0..ui.tabs.len() {
-                    ui.flush_pending(index, window, cx);
-                }
-            });
-            if !ui
-                .read(cx)
-                .tabs
-                .iter()
-                .any(|tab| tab.dirty.get() || tab.running.is_some())
-            {
-                return true;
-            }
-            window.open_alert_dialog(cx, move |dialog, _, _| {
-                let ui = ui.clone();
-                dialog
-                    .entrance(DialogEntrance::Fade)
-                    .centered()
-                    .title("Quit Hurl UI?")
-                    .description("Stop active runs and discard any edits that could not be saved.")
-                    .show_cancel(true)
-                    .ok_text("Quit")
-                    .on_ok(move |_, window, cx| {
-                        ui.update(cx, |ui, cx| {
-                            if ui.has_runs() {
-                                ui.quitting = true;
-                                for index in 0..ui.tabs.len() {
-                                    ui.cancel(index);
-                                }
-                                cx.notify();
-                            } else {
-                                window.remove_window();
-                            }
-                        });
-                        true
-                    })
-            });
-            false
+            weak.upgrade()
+                .is_none_or(|ui| Self::should_close(ui, window, cx))
         });
         ui
+    }
+
+    fn should_close(ui: Entity<Self>, window: &mut Window, cx: &mut App) -> bool {
+        if ui.read(cx).quitting {
+            return false;
+        }
+        ui.update(cx, |ui, cx| {
+            for index in 0..ui.tabs.len() {
+                ui.flush_pending(index, window, cx);
+            }
+        });
+        if !ui
+            .read(cx)
+            .tabs
+            .iter()
+            .any(|tab| tab.dirty.get() || tab.running.is_some())
+        {
+            return true;
+        }
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let ui = ui.clone();
+            dialog
+                .entrance(DialogEntrance::Fade)
+                .centered()
+                .title("Quit Hurl UI?")
+                .description("Stop active runs and discard any edits that could not be saved.")
+                .show_cancel(true)
+                .ok_text("Quit")
+                .on_ok(move |_, window, cx| {
+                    ui.update(cx, |ui, cx| {
+                        if ui.has_runs() {
+                            ui.quitting = true;
+                            for index in 0..ui.tabs.len() {
+                                ui.cancel(index);
+                            }
+                            cx.notify();
+                        } else {
+                            window.remove_window();
+                        }
+                    });
+                    true
+                })
+        });
+        false
     }
 
     fn theme(&self, window: &mut Window, cx: &mut App) {
@@ -720,11 +729,18 @@ impl Workspace {
         self.refresh_rows(cx);
     }
 
+    // Tabs are appended in the model but displayed from newest to oldest.
+    fn reveal_tab(&self, index: usize) {
+        if index < self.tabs.len() {
+            self.tab_scroll.scroll_to_item(self.tabs.len() - 1 - index);
+        }
+    }
+
     fn activate(&mut self, title: &str) -> bool {
         self.opening = None;
         if let Some(i) = self.tabs.iter().position(|t| t.title == title) {
             self.active = i;
-            self.tab_scroll.scroll_to_item(i);
+            self.reveal_tab(i);
             return true;
         }
         false
@@ -732,13 +748,13 @@ impl Workspace {
 
     fn push(&mut self, row: &Row, title: String, doc: Document, original: String, dirty: Dirty) {
         self.active = self.tabs.len();
-        self.tab_scroll.scroll_to_item(self.active);
         self.tabs.push(Tab {
             root: row.root.clone(),
             path: row.path.clone(),
             title,
             document: doc,
             assist: None,
+            hide_response: false,
             file_index: OnceCell::new(),
             line_width: OnceCell::new(),
             original,
@@ -755,6 +771,7 @@ impl Workspace {
             syntax_message: None,
             syntax_check: None,
         });
+        self.reveal_tab(self.active);
     }
 
     fn open_file(
@@ -805,7 +822,7 @@ impl Workspace {
                         // A requested run survives navigation without stealing the new tab's focus.
                         if !foreground {
                             ui.active = previous;
-                            ui.tab_scroll.scroll_to_item(previous);
+                            ui.reveal_tab(previous);
                         }
                     }
                     Err(e) => ui.error = Some(e),
@@ -1066,6 +1083,10 @@ impl Workspace {
         Ok(())
     }
 
+    fn manage_variables(&mut self) {
+        self.open_tool("Variable files", Document::VariableFiles, Dirty::default());
+    }
+
     fn edit_variable_file(
         &mut self,
         path: &str,
@@ -1075,9 +1096,11 @@ impl Workspace {
         if !self.variable_files().contains_key(path) {
             return Err(format!("Variable file unavailable: {path}"));
         }
-        if self.activate(path) {
+        self.manage_variables();
+        if self.tabs[self.active].path == path {
             return Ok(());
         }
+        self.save_tab(self.active, window, cx)?;
         let variables = collection::read_variable_file(&self.core.config_dir, Path::new(path))?;
         let dirty = Dirty::default();
         let rows = variables
@@ -1091,20 +1114,15 @@ impl Workspace {
             }
         })
         .detach();
-        let doc = Document::Environment {
+        let tab = &mut self.tabs[self.active];
+        tab.path = path.into();
+        tab.dirty = dirty;
+        tab.message = "Ready".into();
+        tab.document = Document::Environment {
             filter,
             rows,
             original: variables,
         };
-        let root = Row {
-            path: path.into(),
-            root: String::new(),
-            target: Target::Folder,
-            text: basename(path).into(),
-            method: None,
-            depth: 0,
-        };
-        self.push(&root, path.into(), doc, String::new(), dirty);
         Ok(())
     }
 
@@ -1323,7 +1341,7 @@ impl Workspace {
         } else if to <= self.active && self.active < from {
             self.active += 1;
         }
-        self.tab_scroll.scroll_to_item(to);
+        self.reveal_tab(to);
     }
 
     fn remove_tab(&mut self, index: usize) {
@@ -1342,7 +1360,7 @@ impl Workspace {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
-        self.tab_scroll.scroll_to_item(self.active);
+        self.reveal_tab(self.active);
         let target = match &tab.document {
             Document::Entry(f) if f.entry.index == 0 => Target::File,
             Document::Entry(f) => Target::Entry(f.entry.index),
@@ -1411,14 +1429,8 @@ impl Workspace {
                     || (folder_run && Path::new(&tab.path).starts_with(&active.path))
             }
             Document::Environment { .. } => {
-                self.settings
-                    .selected_variables
-                    .get(&active.root)
-                    .is_some_and(|paths| paths.contains(&tab.path))
-                    && (folder_run
-                        || self
-                            .settings
-                            .variable_available(&active.root, &active.path, &tab.path))
+                self.settings.selected_variables.contains(&tab.path)
+                    && self.variable_applies(&active.root, &active.path, folder_run, &tab.path)
             }
             Document::Preferences { .. } => true,
             _ => false,
@@ -1481,9 +1493,19 @@ impl Workspace {
             .enumerate()
             .collect();
         tab.results = results;
+        tab.hide_response = false;
         tab.running = Some(Running {
             active: HashMap::new(),
             queue,
+            variable_scopes: self
+                .settings
+                .selected_variables
+                .iter()
+                .map(|path| {
+                    let global = matches!(self.settings.variable_files.get(path), Some(None));
+                    (path.clone(), if global { "Global" } else { "Private" })
+                })
+                .collect(),
             limit,
             started: std::time::Instant::now(),
             stopping: false,
@@ -1556,7 +1578,7 @@ impl Workspace {
             })
         });
         cx.spawn_in(window, async move |this, cx| {
-            let report = task.await;
+            let mut report = task.await;
             let _ = this.update_in(cx, |ui, window, cx| {
                 // Other tabs may have closed while this worker was running.
                 let Some(index) = ui.tabs.iter().position(|tab| {
@@ -1578,6 +1600,15 @@ impl Workspace {
                         window.remove_window();
                     }
                     return;
+                }
+                if let Some(files) = report["variableFiles"].as_array() {
+                    report["variableScopes"] = files
+                        .iter()
+                        .map(|path| {
+                            let scope = path.as_str().and_then(|p| run.variable_scopes.get(p));
+                            json!(scope.copied().unwrap_or("CLI"))
+                        })
+                        .collect();
                 }
                 tab.message = crate::results::summary(&report);
                 tab.results.duration_ms = run.started.elapsed().as_millis() as u64;
@@ -1727,11 +1758,6 @@ impl Workspace {
                         if root == &row.root {
                             root.clone_from(&moved);
                         }
-                    }
-                    if let Some(files) = self.settings.selected_variables.remove(&row.root) {
-                        self.settings
-                            .selected_variables
-                            .insert(moved.clone(), files);
                     }
                     scan_root.clone_from(&moved);
                 }

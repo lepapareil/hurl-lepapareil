@@ -55,7 +55,7 @@ Architecture: $arch
 Priority: optional
 Maintainer: Fabrice Reix <fabrice.reix@orange.com>
 Depends: libc6, libgcc-s1, libxcb1, libxkbcommon0, libxkbcommon-x11-0
-Recommends: hurl (>= $version), libfontconfig1, libwayland-client0, libvulkan1, libegl1, xdg-desktop-portal, adwaita-icon-theme-full | adwaita-icon-theme (>= 43) | dmz-cursor-theme
+Recommends: hurl (>= $version), libfontconfig1, libwayland-client0, libvulkan1, libegl1, xdg-desktop-portal, zenity | kdialog | yad, adwaita-icon-theme-full | adwaita-icon-theme (>= 43) | dmz-cursor-theme
 Description: Desktop client for Hurl
  Edit and run HTTP requests in Hurl files and inspect the responses.
  The hurl package provides the hurl and hurlfmt executables.
