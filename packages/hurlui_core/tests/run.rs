@@ -216,6 +216,26 @@ fn masks_echoed_secrets_and_hides_unfiltered_capture_bodies() {
 }
 
 #[test]
+fn variable_files_override_in_selection_order_but_mask_all_secrets() {
+    let Some(fx) = fixture("selected-files") else {
+        return;
+    };
+    let local = PathBuf::from(&fx.collection).join("local.env");
+    let external = fx.root.join("other.env");
+    std::fs::write(&external, "token=public-value\n").unwrap();
+    let file = fx.file(
+        "ordered",
+        "GET {{base_url}}/echo\nX-Token: {{token}}\nHTTP 200\n",
+    );
+    for paths in [[&local, &external], [&external, &local]] {
+        let result = fx.run(&file, json!({"environment":null,"variableFiles": paths}));
+        assert_eq!(result["success"], true, "{}", result["stderr"]);
+        assert!(!result.to_string().contains("s3cr3t-value"));
+    }
+    assert_eq!(*fx.tokens.lock().unwrap(), ["public-value", "s3cr3t-value"]);
+}
+
+#[test]
 fn runs_a_file_and_reports_entries() {
     let Some(fx) = fixture("file") else { return };
     let file = fx.file("users", USERS);

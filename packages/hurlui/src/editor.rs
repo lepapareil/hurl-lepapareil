@@ -547,7 +547,7 @@ impl Form {
 }
 
 // When the last edited row is cleared, keep its inputs (and focus) as the placeholder.
-fn needs_row<T>(rows: &mut Vec<T>, empty: impl Fn(&T) -> bool) -> bool {
+pub(crate) fn needs_row<T>(rows: &mut Vec<T>, empty: impl Fn(&T) -> bool) -> bool {
     if !rows.last().is_some_and(&empty) {
         return true;
     }
@@ -562,8 +562,8 @@ pub enum Document {
     File(Code),
     Entry(Box<Form>),
     Runner,
+    VariableFiles,
     Environment {
-        name: String,
         filter: Field,
         rows: Vec<Pair>,
         original: Vec<Variable>,

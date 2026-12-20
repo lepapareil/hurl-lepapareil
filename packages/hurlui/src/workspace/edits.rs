@@ -8,21 +8,21 @@ use std::{collections::HashSet, ops::Range, time::Duration};
 pub(super) enum Key {
     Hurl(String),
     Options(String),
-    Environment(String, String),
+    Environment(String),
     Preferences,
 }
 
 impl Key {
     pub fn path(&self) -> Option<&str> {
         match self {
-            Self::Hurl(path) | Self::Options(path) | Self::Environment(path, _) => Some(path),
+            Self::Hurl(path) | Self::Options(path) | Self::Environment(path) => Some(path),
             Self::Preferences => None,
         }
     }
 
     pub fn relocate(&mut self, new: String) {
         match self {
-            Self::Hurl(path) | Self::Options(path) | Self::Environment(path, _) => *path = new,
+            Self::Hurl(path) | Self::Options(path) | Self::Environment(path) => *path = new,
             Self::Preferences => (),
         }
     }
@@ -113,11 +113,9 @@ impl Tab {
         match &self.document {
             Document::File(_) | Document::Entry(_) => Some(Key::Hurl(self.path.clone())),
             Document::Options(_) => Some(Key::Options(self.path.clone())),
-            Document::Environment { name, .. } => {
-                Some(Key::Environment(self.root.clone(), name.clone()))
-            }
+            Document::Environment { .. } => Some(Key::Environment(self.path.clone())),
             Document::Preferences { .. } => Some(Key::Preferences),
-            Document::Runner | Document::Search => None,
+            Document::Runner | Document::Search | Document::VariableFiles => None,
         }
     }
 
@@ -132,7 +130,9 @@ impl Tab {
                 options: prefs.options.clone(),
                 verbosity: prefs.verbosity.clone(),
             },
-            Document::Runner | Document::Search => unreachable!("not an editable document"),
+            Document::Runner | Document::Search | Document::VariableFiles => {
+                unreachable!("not an editable document")
+            }
         }
     }
 
@@ -171,7 +171,11 @@ impl Tab {
                 verbosity: verbosity.clone(),
             },
             Document::Environment { rows, .. } => {
-                let values: Vec<_> = rows.iter().map(|row| row.variable(inputs)).collect();
+                let values: Vec<_> = rows
+                    .iter()
+                    .map(|row| row.variable(inputs))
+                    .filter(|v| !v.name.is_empty() || !v.value.is_empty())
+                    .collect();
                 let mut names = HashSet::new();
                 for variable in &values {
                     let key = variable.name.trim();
@@ -184,7 +188,9 @@ impl Tab {
                 }
                 Version::Environment(values)
             }
-            Document::Runner | Document::Search => unreachable!("not an editable document"),
+            Document::Runner | Document::Search | Document::VariableFiles => {
+                unreachable!("not an editable document")
+            }
         })
     }
 

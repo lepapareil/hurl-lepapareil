@@ -3,8 +3,9 @@ use crate::results::AssertionTarget;
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::input::{InputHitArea, RopeExt};
 use gpui_kit::{
-    AnyElement, App, Bounds, Context, IntoElement, MouseButton, MouseUpEvent, PathBuilder, Pixels,
-    Point, SharedString, Styled, Window, canvas, fill, point, px,
+    AnyElement, App, Bounds, Context, Focusable, IntoElement, KeystrokeEvent, MouseButton,
+    MouseUpEvent, PathBuilder, Pixels, Point, SharedString, Styled, Window, canvas, fill, point,
+    px,
 };
 use hurlui_core::hurlfile::{self, Part, SourceSpan};
 use std::path::Path;
@@ -38,6 +39,7 @@ pub(super) struct Assist {
     pub form: Form,
     pub linked: bool,
     pub source: SharedString,
+    spans: Vec<SourceSpan>,
     pub line: usize,
     pub error: Option<String>,
     pub changed: Dirty,
@@ -57,6 +59,75 @@ impl Tab {
             assist.linked = false;
             assist.form.marked = None;
         }
+    }
+
+    fn assist_at(
+        &mut self,
+        click: Option<Point<Pixels>>,
+        w: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let Document::File(code) = &self.document else {
+            return;
+        };
+        let state = code.read(cx);
+        if !state.selected_range().is_empty()
+            || self
+                .assist
+                .as_ref()
+                .is_some_and(|a| a.error.is_some() || a.changed.get())
+        {
+            return;
+        }
+        let (line, offset) = if let Some(position) = click {
+            let Some(hit) = state.hit_test(position) else {
+                return;
+            };
+            let Some(line) = hit.row else { return };
+            let InputHitArea::Text { offset, .. } = hit.area else {
+                return;
+            };
+            if hit.spacer
+                || !state
+                    .row_bounds(line)
+                    .is_some_and(|bounds| bounds.contains(&position))
+            {
+                return;
+            }
+            (line, offset)
+        } else {
+            if !state.focus_handle(cx).is_focused(w) {
+                return;
+            }
+            (state.cursor_position().line as usize, state.cursor())
+        };
+        self.clear_link();
+        let text = state.text();
+        if text.slice_line(line).chars().all(char::is_whitespace) {
+            cx.notify();
+            return;
+        }
+        let column = offset.saturating_sub(text.line_start_offset(line));
+        // Only a click on a new line transfers input focus to the form.
+        let target = if click.is_some() && self.assist.as_ref().is_none_or(|a| a.line != line) {
+            FieldTarget::Focus(column)
+        } else {
+            FieldTarget::Mark(column)
+        };
+        // Arrow keys within the same request should not reparse the file or rebuild the form.
+        if let Some(assist) = &mut self.assist
+            && text == assist.source.as_ref()
+            && let Some(span) = assist.spans.iter().find(|s| s.lines.contains(&line))
+        {
+            assist.line = line;
+            assist.linked = true;
+            assist.form.marked = assist
+                .form
+                .target(span, &assist.source, line, target, w, cx);
+        } else if let Some(assist) = Assist::from_line(state.value(), line, target, w, cx) {
+            self.assist = Some(assist);
+        }
+        cx.notify();
     }
 
     pub(super) fn form(&self) -> Option<&Form> {
@@ -104,8 +175,9 @@ impl Tab {
         }
         let (entries, spans) = hurlfile::parse_located(&self.original);
         let mut span = spans
-            .into_iter()
+            .iter()
             .find(|s| s.entry == entry && s.lines.contains(&line))
+            .cloned()
             .ok_or(stale)?;
         let column = match span.part {
             Part::Asserts => 0,
@@ -122,15 +194,8 @@ impl Tab {
                 } else {
                     FieldTarget::Section(false)
                 };
-                self.assist = Some(Assist::new(
-                    code.read(cx).value(),
-                    line,
-                    &entries,
-                    &span,
-                    target,
-                    w,
-                    cx,
-                ));
+                self.assist =
+                    Assist::new(code.read(cx).value(), line, &entries, &spans, target, w, cx);
             }
             code.update(cx, |state, cx| {
                 let position = lsp_types::Position::new(line as u32, 0);
@@ -433,32 +498,33 @@ impl Assist {
         cx: &mut Context<Workspace>,
     ) -> Option<Box<Self>> {
         let (entries, spans) = hurlfile::parse_located(&source);
-        let span = spans.iter().find(|s| s.lines.contains(&line))?;
-        Some(Self::new(source, line, &entries, span, target, w, cx))
+        Self::new(source, line, &entries, &spans, target, w, cx)
     }
 
     fn new(
         source: SharedString,
         line: usize,
         entries: &[hurlfile::Entry],
-        span: &SourceSpan,
+        spans: &[SourceSpan],
         target: FieldTarget,
         w: &mut Window,
         cx: &mut Context<Workspace>,
-    ) -> Box<Self> {
+    ) -> Option<Box<Self>> {
+        let span = spans.iter().find(|s| s.lines.contains(&line))?;
         let entry = span.entry;
         let hints = editor::FormHints::from_entries(entries, entry);
         let changed = Dirty::default();
         let mut form = Form::new(entries[entry - 1].clone(), hints, &changed, w, cx);
         form.marked = form.target(span, &source, line, target, w, cx);
-        Box::new(Self {
+        Some(Box::new(Self {
             form,
             linked: !matches!(target, FieldTarget::Section(false)),
             source,
+            spans: spans.iter().filter(|s| s.entry == entry).cloned().collect(),
             line,
             changed,
             error: None,
-        })
+        }))
     }
 }
 
@@ -597,6 +663,7 @@ impl Assist {
             state.replace(replacement.to_owned(), w, cx);
         });
         self.source = next.into();
+        self.spans.clear();
         self.line = line;
         self.form.marked = None;
         Ok(())
@@ -679,53 +746,24 @@ impl Workspace {
         {
             return;
         }
-        let tab = &mut self.tabs[self.active];
-        let Document::File(code) = &tab.document else {
-            return;
-        };
-        let state = code.read(cx);
-        if !state.selected_range().is_empty()
-            || tab.assist.as_ref().is_some_and(|a| a.error.is_some())
+        self.tabs[self.active].assist_at(Some(event.position), w, cx);
+    }
+
+    // Observe the resolved movement after GPUI has moved the caret, not edits or test jumps.
+    pub(super) fn assist_navigation(
+        &mut self,
+        event: &KeystrokeEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event
+            .action
+            .as_ref()
+            .is_some_and(|action| action.name().starts_with("input::Move"))
+            && let Some(tab) = self.tabs.get_mut(self.active)
         {
-            return;
+            tab.assist_at(None, w, cx);
         }
-        let Some(hit) = state.hit_test(event.position) else {
-            return;
-        };
-        let Some(line) = hit.row else { return };
-        let InputHitArea::Text { offset, .. } = hit.area else {
-            return;
-        };
-        if hit.spacer
-            || !state
-                .row_bounds(line)
-                .is_some_and(|bounds| bounds.contains(&event.position))
-        {
-            return;
-        }
-        tab.results.linked_test = None;
-        let column = offset.saturating_sub(state.text().line_start_offset(line));
-        // Keep the raw caret on repeat clicks, but still follow the clicked field.
-        if let Some(assist) = &mut tab.assist
-            && assist.line == line
-            && let Some(span) = hurlfile::parse_located(&assist.source)
-                .1
-                .into_iter()
-                .find(|s| s.lines.contains(&line))
-        {
-            assist.linked = true;
-            assist.form.marked = assist.form.target(
-                &span,
-                &assist.source,
-                line,
-                FieldTarget::Mark(column),
-                w,
-                cx,
-            );
-        } else {
-            tab.assist = Assist::from_line(state.value(), line, FieldTarget::Focus(column), w, cx);
-        }
-        cx.notify();
     }
 
     pub(super) fn sync_assists(&mut self, w: &mut Window, cx: &mut Context<Self>) {

@@ -7,7 +7,7 @@ use gpui_kit::{App, AppContext, Entity, HighlightStyle, Hsla, Image, ImageFormat
 use html5ever::{parse_document, serialize, tendril::TendrilSink};
 use markup5ever_rcdom::{NodeData, RcDom, SerializableHandle};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 use std::path::Path;
 use std::rc::Rc;
@@ -300,26 +300,61 @@ impl Results {
                     .display()
                     .to_string(),
             );
-            self.folder_rows.push(FolderRow {
-                file,
-                request: None,
-            });
-            self.folder_rows
-                .extend(entries.iter().map(|entry| FolderRow {
-                    file,
-                    request: Some(FolderRequest {
-                        index: entry.index,
-                        method: entry.method.clone(),
-                        label: if entry.name.is_empty() {
-                            entry.url.clone()
-                        } else {
-                            entry.name.clone()
-                        },
-                        exchange: None,
-                    }),
-                }));
+            self.add_rows(file, entries);
         });
         paths
+    }
+
+    pub fn restore(
+        &mut self,
+        files: Vec<String>,
+        reports: Vec<Value>,
+        folder: Option<&hurlui_core::collection::Collection>,
+        root: &str,
+    ) {
+        self.files = files;
+        if !self.files.is_empty()
+            && let Some(folder) = folder
+        {
+            // Preserve the run's order and filter, even if the current scan differs.
+            let root = Path::new(root);
+            let mut slots: HashMap<_, _> = self
+                .files
+                .iter()
+                .enumerate()
+                .map(|(i, file)| (root.join(file), i))
+                .collect();
+            crate::model::files(&folder.children, root, &mut |path, entries| {
+                if let Some(file) = slots.remove(Path::new(path)) {
+                    self.add_rows(file, entries);
+                }
+            });
+            self.folder_rows.sort_by_key(|row| row.file);
+        }
+        for (slot, report) in reports.into_iter().enumerate() {
+            self.add_report(slot, report);
+        }
+    }
+
+    fn add_rows(&mut self, file: usize, entries: &[hurlui_core::collection::EntrySummary]) {
+        self.folder_rows.push(FolderRow {
+            file,
+            request: None,
+        });
+        self.folder_rows
+            .extend(entries.iter().map(|entry| FolderRow {
+                file,
+                request: Some(FolderRequest {
+                    index: entry.index,
+                    method: entry.method.clone(),
+                    label: if entry.name.is_empty() {
+                        entry.url.clone()
+                    } else {
+                        entry.name.clone()
+                    },
+                    exchange: None,
+                }),
+            }));
     }
 
     fn update_folder_rows(&mut self, file: usize, report: &Value) {
@@ -442,19 +477,25 @@ impl Results {
 
     pub fn insert(&mut self, index: usize, mut report: Value, window: &mut Window, cx: &mut App) {
         if !self.files.is_empty() {
+            limit_folder_payload(&mut report, &mut self.retained_bytes);
+        }
+        self.add_report(index, report);
+        // A later completion must not replace the response the user is inspecting.
+        if self.files.is_empty() || self.reports.len() == 1 {
+            self.select_report(index, window, cx);
+        }
+    }
+
+    fn add_report(&mut self, index: usize, report: Value) {
+        if !self.files.is_empty() {
             if report["success"] == true {
                 self.passed += 1;
             } else if report["cancelled"] != true {
                 self.failed += 1;
             }
-            limit_folder_payload(&mut report, &mut self.retained_bytes);
             self.update_folder_rows(index, &report);
         }
         self.reports.insert(index, report);
-        // A later completion must not replace the response the user is inspecting.
-        if self.files.is_empty() || self.reports.len() == 1 {
-            self.select_report(index, window, cx);
-        }
     }
 
     pub fn refresh(&mut self, window: &mut Window, cx: &mut App) {

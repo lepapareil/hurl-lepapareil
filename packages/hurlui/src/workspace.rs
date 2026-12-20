@@ -1,20 +1,23 @@
 mod assist;
 mod edits;
+mod runs;
 mod search;
 mod session;
 #[cfg(test)]
 mod tests;
+mod variables;
 mod view;
 
 use crate::editor::{self, Dirty, Document, Field, Form, Pair};
 use crate::model::{self, FileFilter, Row, Settings, Target, basename};
 use crate::results::Results;
 use edits::{Key, Version};
+use gpui_kit::component::dialog::DialogEntrance;
 use gpui_kit::component::input::InputEvent;
 use gpui_kit::component::{Theme, ThemeMode, WindowExt};
 use gpui_kit::{
     App, AppContext, ClipboardItem, Context, FocusHandle, PathPromptOptions, Pixels, Point,
-    PromptLevel, ScrollHandle, ScrollStrategy, Task, UniformListScrollHandle, Window, actions, rgb,
+    ScrollHandle, ScrollStrategy, Task, UniformListScrollHandle, Window, actions, rgb,
 };
 use hurlui_core::collection::{self, Collection};
 use hurlui_core::hurlfile::{self, Entry};
@@ -59,6 +62,7 @@ struct Tab {
     autosave: Option<Task<()>>,
     save_error: Option<String>,
     results: Results,
+    saved_run: Option<u64>,
     run_mode: RunMode,
     running: Option<Running>,
     message: String,
@@ -124,10 +128,6 @@ enum Operation {
     Move,
     Clone,
     Delete,
-    NewEnv,
-    CloneEnv,
-    RenameEnv,
-    DeleteEnv,
     Import,
 }
 
@@ -170,6 +170,7 @@ pub struct Workspace {
     settings: Settings,
     settings_error: Option<String>,
     folders: HashMap<String, Collection>,
+    variable_keys: HashMap<String, Vec<String>>,
     scans: HashMap<String, usize>,
     rows: Vec<Row>,
     tree_scroll: UniformListScrollHandle,
@@ -184,6 +185,7 @@ pub struct Workspace {
     source_search: search::Search,
     option_search: Field,
     tabs: Vec<Tab>,
+    run_index: runs::Index,
     edits: HashMap<edits::Key, edits::History>,
     restoring: bool,
     tab_scroll: ScrollHandle,
@@ -251,12 +253,6 @@ impl Workspace {
             }
         })
         .detach();
-        cx.observe_window_appearance(window, |ui, w, cx| {
-            if ui.settings.prefs.theme == "system" {
-                ui.theme(w, cx);
-            }
-        })
-        .detach();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let mut ui = Self {
@@ -265,6 +261,7 @@ impl Workspace {
             settings,
             settings_error: error.clone(),
             folders: HashMap::new(),
+            variable_keys: HashMap::new(),
             scans: HashMap::new(),
             rows: vec![],
             tree_scroll: UniformListScrollHandle::new(),
@@ -279,6 +276,7 @@ impl Workspace {
             source_search: search::Search::new(window, cx),
             option_search,
             tabs: vec![],
+            run_index: runs::Index::default(),
             edits: HashMap::new(),
             restoring: false,
             tab_scroll: ScrollHandle::new(),
@@ -303,11 +301,21 @@ impl Workspace {
             .collect();
         ui.restore_session(scans, window, cx);
         cx.observe_self(|ui, _| ui.remember_session()).detach();
+        cx.observe_keystrokes(Self::assist_navigation).detach();
         cx.observe_in(&cx.entity(), window, |ui, _, w, cx| {
             ui.sync_assists(w, cx);
             ui.schedule_edits(w, cx);
         })
         .detach();
+        for path in ui.settings.variable_files.keys() {
+            match collection::read_variable_file(&ui.core.config_dir, Path::new(path)) {
+                Ok(rows) => {
+                    ui.variable_keys
+                        .insert(path.clone(), rows.into_iter().map(|v| v.name).collect());
+                }
+                Err(error) => ui.error = Some(error),
+            }
+        }
         ui.refresh_rows(cx);
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
@@ -330,32 +338,30 @@ impl Workspace {
             {
                 return true;
             }
-            let answer = window.prompt(
-                PromptLevel::Warning,
-                "Stop active runs, discard any edits that could not be saved and quit Hurl UI?",
-                None,
-                &["Cancel", "Quit"],
-                cx,
-            );
-            window
-                .spawn(cx, async move |cx| {
-                    if answer.await == Ok(1) {
-                        let _ = cx.update(|window, cx| {
-                            ui.update(cx, |ui, cx| {
-                                if ui.has_runs() {
-                                    ui.quitting = true;
-                                    for index in 0..ui.tabs.len() {
-                                        ui.cancel(index);
-                                    }
-                                    cx.notify();
-                                } else {
-                                    window.remove_window();
+            window.open_alert_dialog(cx, move |dialog, _, _| {
+                let ui = ui.clone();
+                dialog
+                    .entrance(DialogEntrance::Fade)
+                    .centered()
+                    .title("Quit Hurl UI?")
+                    .description("Stop active runs and discard any edits that could not be saved.")
+                    .show_cancel(true)
+                    .ok_text("Quit")
+                    .on_ok(move |_, window, cx| {
+                        ui.update(cx, |ui, cx| {
+                            if ui.has_runs() {
+                                ui.quitting = true;
+                                for index in 0..ui.tabs.len() {
+                                    ui.cancel(index);
                                 }
-                            });
+                                cx.notify();
+                            } else {
+                                window.remove_window();
+                            }
                         });
-                    }
-                })
-                .detach();
+                        true
+                    })
+            });
             false
         });
         ui
@@ -364,8 +370,7 @@ impl Workspace {
     fn theme(&self, window: &mut Window, cx: &mut App) {
         match self.settings.prefs.theme.as_str() {
             "dark" => Theme::change(ThemeMode::Dark, Some(window), cx),
-            "light" => Theme::change(ThemeMode::Light, Some(window), cx),
-            _ => Theme::sync_system_appearance(Some(window), cx),
+            _ => Theme::change(ThemeMode::Light, Some(window), cx),
         }
         Theme::update(cx, |theme| {
             let dark = theme.is_dark();
@@ -430,15 +435,11 @@ impl Workspace {
         let Some(tab) = self.tabs.get(self.active) else {
             return vec![];
         };
-        let Some(name) = self.settings.active_env.get(&tab.root) else {
-            return vec![];
-        };
-        self.folders
-            .get(&tab.root)
-            .into_iter()
-            .flat_map(|folder| &folder.environments)
-            .filter(|env| env.name == *name)
-            .flat_map(|env| env.variables.iter().map(|variable| variable.name.clone()))
+        self.settings
+            .active_variables(&tab.root, &tab.path)
+            .filter_map(|path| self.variable_keys.get(path))
+            .flatten()
+            .cloned()
             .collect()
     }
 
@@ -570,6 +571,12 @@ impl Workspace {
                     Ok(folder) => {
                         if let Err(e) = ui.core.watch(&path) {
                             ui.error = Some(e);
+                        }
+                        for file in &folder.environments {
+                            ui.variable_keys.insert(
+                                file.path.clone(),
+                                file.variables.iter().map(|v| v.name.clone()).collect(),
+                            );
                         }
                         ui.folders.insert(path.clone(), folder);
                         ui.reload_changed(&path, window, cx);
@@ -740,6 +747,7 @@ impl Workspace {
             autosave: None,
             save_error: None,
             results: Results::default(),
+            saved_run: None,
             run_mode: RunMode::Sequential,
             running: None,
             message: "Ready".into(),
@@ -1058,25 +1066,21 @@ impl Workspace {
         Ok(())
     }
 
-    fn environment(
+    fn edit_variable_file(
         &mut self,
-        row: &Row,
-        name: &str,
+        path: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        let title = format!("{}/{name}.env", row.root);
-        if self.activate(&title) {
+        if !self.variable_files().contains_key(path) {
+            return Err(format!("Variable file unavailable: {path}"));
+        }
+        if self.activate(path) {
             return Ok(());
         }
-        let env = self
-            .folders
-            .get(&row.root)
-            .and_then(|f| f.environments.iter().find(|e| e.name == name))
-            .ok_or("Environment unavailable")?;
+        let variables = collection::read_variable_file(&self.core.config_dir, Path::new(path))?;
         let dirty = Dirty::default();
-        let rows = env
-            .variables
+        let rows = variables
             .iter()
             .map(|v| Pair::new(&v.name, &v.value, v.secret, &dirty, window, cx))
             .collect();
@@ -1088,20 +1092,19 @@ impl Workspace {
         })
         .detach();
         let doc = Document::Environment {
-            name: name.into(),
             filter,
             rows,
-            original: env.variables.clone(),
+            original: variables,
         };
         let root = Row {
-            path: row.root.clone(),
-            root: row.root.clone(),
+            path: path.into(),
+            root: String::new(),
             target: Target::Folder,
-            text: basename(&row.root).into(),
+            text: basename(path).into(),
             method: None,
             depth: 0,
         };
-        self.push(&root, title, doc, String::new(), dirty);
+        self.push(&root, path.into(), doc, String::new(), dirty);
         Ok(())
     }
 
@@ -1167,25 +1170,17 @@ impl Workspace {
                 }
                 tab.original = editor::read_options(&tab.path)?;
             }
-            (Document::Environment { name, original, .. }, Version::Environment(values)) => {
-                let current = collection::environments(dir, &tab.root)
-                    .into_iter()
-                    .find(|env| env.name == *name)
-                    .ok_or("Environment removed")?;
-                if current.variables != *original {
-                    return Err("Environment changed on disk".into());
+            (Document::Environment { original, .. }, Version::Environment(values)) => {
+                let path = Path::new(&tab.path);
+                if collection::read_variable_file(dir, path)? != *original {
+                    return Err("Variable file changed on disk".into());
                 }
-                collection::save_environment(dir, &tab.root, name, values)?;
-                let environments = collection::environments(dir, &tab.root);
-                *original = environments
-                    .iter()
-                    .find(|env| env.name == *name)
-                    .ok_or("Cannot reload environment")?
-                    .variables
-                    .clone();
-                if let Some(folder) = self.folders.get_mut(&tab.root) {
-                    folder.environments = environments;
-                }
+                collection::save_variable_file(dir, path, values)?;
+                *original = collection::read_variable_file(dir, path)?;
+                self.variable_keys.insert(
+                    tab.path.clone(),
+                    original.iter().map(|v| v.name.clone()).collect(),
+                );
             }
             (Document::File(_) | Document::Entry(_), Version::Hurl(text)) => {
                 let current = collection::read_text(&tab.path)?;
@@ -1274,28 +1269,32 @@ impl Workspace {
             self.error = Some("Stop the run before closing its tab".into());
         } else if tab.dirty.get() {
             let title = tab.title.clone();
-            let answer = window.prompt(
-                PromptLevel::Warning,
-                "Could not save changes. Discard them?",
-                tab.save_error.as_deref(),
-                &["Cancel", "Discard"],
-                cx,
-            );
-            cx.spawn(async move |this, cx| {
-                if answer.await == Ok(1) {
-                    let _ = this.update(cx, |ui, cx| {
-                        if let Some(i) = ui
-                            .tabs
-                            .iter()
-                            .position(|tab| tab.title == title && tab.running.is_none())
-                        {
-                            ui.remove_tab(i);
-                            cx.notify();
-                        }
-                    });
-                }
-            })
-            .detach();
+            let message = tab.save_error.clone().unwrap_or_else(|| title.clone());
+            let workspace = cx.entity();
+            window.open_alert_dialog(cx, move |dialog, _, _| {
+                let title = title.clone();
+                let workspace = workspace.clone();
+                dialog
+                    .entrance(DialogEntrance::Fade)
+                    .centered()
+                    .title("Could not save changes. Discard them?")
+                    .description(message.clone())
+                    .show_cancel(true)
+                    .ok_text("Discard")
+                    .on_ok(move |_, _, cx| {
+                        workspace.update(cx, |ui, cx| {
+                            if let Some(i) = ui
+                                .tabs
+                                .iter()
+                                .position(|tab| tab.title == title && tab.running.is_none())
+                            {
+                                ui.remove_tab(i);
+                                cx.notify();
+                            }
+                        });
+                        true
+                    })
+            });
         } else {
             self.remove_tab(index);
         }
@@ -1411,8 +1410,15 @@ impl Workspace {
                 Path::new(&active.path).starts_with(&tab.path)
                     || (folder_run && Path::new(&tab.path).starts_with(&active.path))
             }
-            Document::Environment { name, .. } => {
-                tab.root == active.root && self.settings.active_env.get(&tab.root) == Some(name)
+            Document::Environment { .. } => {
+                self.settings
+                    .selected_variables
+                    .get(&active.root)
+                    .is_some_and(|paths| paths.contains(&tab.path))
+                    && (folder_run
+                        || self
+                            .settings
+                            .variable_available(&active.root, &active.path, &tab.path))
             }
             Document::Preferences { .. } => true,
             _ => false,
@@ -1490,9 +1496,16 @@ impl Workspace {
         let tab = &mut self.tabs[index];
         let Some(run) = &mut tab.running else { return };
         if run.active.is_empty() && run.queue.is_empty() {
+            let stopped = run.stopping;
             tab.running = None;
             if matches!(tab.document, Document::Runner) {
                 tab.message = tab.results.folder_summary();
+            }
+            if !stopped
+                && self.settings_error.is_none()
+                && let Err(error) = tab.save_run(&self.core.config_dir)
+            {
+                self.error = Some(format!("Could not save last run: {error}"));
             }
             return;
         }
@@ -1649,31 +1662,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let dir = &self.core.config_dir;
-        let env = self
-            .settings
-            .active_env
-            .get(&row.root)
-            .cloned()
-            .unwrap_or_default();
-        if matches!(
-            op,
-            Operation::RenameEnv | Operation::DeleteEnv | Operation::CloneEnv
-        ) && Some(env.as_str()) != snapshot
-        {
-            return Err("Selected environment changed. Cancel and try again.".into());
-        }
-        let affected = |t: &Tab| {
-            if matches!(op, Operation::RenameEnv | Operation::DeleteEnv) {
-                t.root == row.root
-                    && matches!(&t.document,Document::Environment { name, .. } if name == &env)
-            } else {
-                Path::new(&t.path).starts_with(&row.path)
-            }
-        };
-        let destructive = matches!(
-            op,
-            Operation::Delete | Operation::RenameEnv | Operation::DeleteEnv
-        );
+        let affected = |t: &Tab| Path::new(&t.path).starts_with(&row.path);
+        let destructive = op == Operation::Delete;
         if (destructive || matches!(op, Operation::Move | Operation::Rename))
             && (self.has_runs() || self.tabs.iter().any(|t| affected(t) && t.dirty.get()))
         {
@@ -1708,7 +1698,8 @@ impl Workspace {
                 }
                 let moved = if op == Operation::Move {
                     let destination = snapshot.ok_or("Missing move destination")?;
-                    let path = collection::move_path(&row.root, &row.path, destination)?;
+                    let path =
+                        collection::move_with_secrets(dir, &row.root, &row.path, destination)?;
                     self.settings.expanded.insert(destination.to_owned(), true);
                     path
                 } else {
@@ -1737,8 +1728,10 @@ impl Workspace {
                             root.clone_from(&moved);
                         }
                     }
-                    if let Some(env) = self.settings.active_env.remove(&row.root) {
-                        self.settings.active_env.insert(moved.clone(), env);
+                    if let Some(files) = self.settings.selected_variables.remove(&row.root) {
+                        self.settings
+                            .selected_variables
+                            .insert(moved.clone(), files);
                     }
                     scan_root.clone_from(&moved);
                 }
@@ -1753,6 +1746,7 @@ impl Workspace {
                             .into_owned()
                     })
                 };
+                self.relocate_variables(relocate);
                 self.edits = std::mem::take(&mut self.edits)
                     .into_iter()
                     .map(|(mut key, history)| {
@@ -1830,42 +1824,6 @@ impl Workspace {
                             .is_some_and(|path| Path::new(path).starts_with(&row.path))
                     });
                 }
-                None
-            }
-            Operation::NewEnv | Operation::CloneEnv => {
-                if op == Operation::CloneEnv {
-                    if self.tabs.iter().any(|t| t.root == row.root && t.dirty.get()
-                        && matches!(&t.document, Document::Environment {name, ..} if name == &env)) {
-                        return Err("Resolve pending edits before duplicating this environment".into());
-                    }
-                    collection::duplicate_environment(dir, &row.root, &env, value)?;
-                } else {
-                    collection::create_environment(dir, &row.root, value)?;
-                }
-                self.settings
-                    .active_env
-                    .insert(row.root.clone(), value.into());
-                None
-            }
-            Operation::RenameEnv => {
-                collection::rename_environment(dir, &row.root, &env, value)?;
-                if let Some(history) = self
-                    .edits
-                    .remove(&Key::Environment(row.root.clone(), env.clone()))
-                {
-                    self.edits
-                        .insert(Key::Environment(row.root.clone(), value.into()), history);
-                }
-                self.settings
-                    .active_env
-                    .insert(row.root.clone(), value.into());
-                None
-            }
-            Operation::DeleteEnv => {
-                collection::delete_environment(dir, &row.root, &env)?;
-                self.edits
-                    .remove(&Key::Environment(row.root.clone(), env.clone()));
-                self.settings.active_env.remove(&row.root);
                 None
             }
             Operation::Import => {

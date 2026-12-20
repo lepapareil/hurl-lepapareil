@@ -542,7 +542,7 @@ fn suggestions(
         && !name.contains('}')
     {
         for variable in variables() {
-            offer(name.trim_start(), &variable, "}}", "Environment");
+            offer(name.trim_start(), &variable, "}}", "Variable file");
         }
     } else if prefix.starts_with('[') {
         for section in SECTIONS {

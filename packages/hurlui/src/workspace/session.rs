@@ -1,4 +1,4 @@
-use super::{Dirty, Document, Entry, Form, Row, Target, Workspace, basename, editor};
+use super::{Dirty, Document, Entry, Form, Row, Target, Workspace, basename, editor, runs};
 use crate::model::{SavedSelection, SavedTab, TabKind};
 use gpui_kit::component::input::InputEvent;
 use gpui_kit::{AppContext, Context, Task, Window};
@@ -36,7 +36,8 @@ enum Restored {
     Hurl(Row, Box<Loaded>),
     Runner(Row),
     Options(Row, String),
-    Environment(Row, String),
+    VariableFile(String),
+    VariableFiles,
     Preferences,
     Search,
 }
@@ -46,6 +47,8 @@ impl SavedTab {
         match self.kind {
             TabKind::Preferences => return Ok(Restored::Preferences),
             TabKind::Search => return Ok(Restored::Search),
+            TabKind::VariableFiles => return Ok(Restored::VariableFiles),
+            TabKind::VariableFile => return Ok(Restored::VariableFile(self.path.clone())),
             _ => {}
         }
         let path = Path::new(&self.path);
@@ -74,9 +77,6 @@ impl SavedTab {
             }
             TabKind::Runner if target == Target::Folder => Ok(Restored::Runner(row)),
             TabKind::Options => Ok(Restored::Options(row, editor::read_options(&self.path)?)),
-            TabKind::Environment(name) if path == root => {
-                Ok(Restored::Environment(row, name.clone()))
-            }
             _ => Err("Invalid saved document".into()),
         }
     }
@@ -87,6 +87,7 @@ impl Workspace {
         if self.restoring || self.settings_error.is_some() {
             return;
         }
+        let mut index = runs::Index::default();
         let tabs: Vec<_> = self
             .tabs
             .iter()
@@ -100,21 +101,27 @@ impl Workspace {
                     Document::Entry(_) => return None,
                     Document::Runner => (TabKind::Runner, None),
                     Document::Options(_) => (TabKind::Options, None),
-                    Document::Environment { name, .. } => {
-                        (TabKind::Environment(name.clone()), None)
-                    }
+                    Document::Environment { .. } => (TabKind::VariableFile, None),
+                    Document::VariableFiles => (TabKind::VariableFiles, None),
                     Document::Preferences { .. } => (TabKind::Preferences, None),
                     Document::Search => (TabKind::Search, None),
                 };
-                Some(SavedTab {
+                let saved = SavedTab {
                     root: tab.root.clone(),
                     path: tab.path.clone(),
                     kind,
                     entry,
                     active: self.active == i,
-                })
+                };
+                if let Some(id) = tab.saved_run {
+                    index.insert(&saved, id);
+                }
+                Some(saved)
             })
             .collect();
+        if let Err(error) = self.run_index.update(&self.core.config_dir, index) {
+            self.error = Some(format!("Could not update saved runs: {error}"));
+        }
         let selection = self.selected.as_ref().map(|row| SavedSelection {
             root: row.root.clone(),
             path: row.path.clone(),
@@ -133,6 +140,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let config = self.core.config_dir.clone();
+        match runs::Index::load(&config) {
+            Ok(index) => self.run_index = index,
+            Err(error) => self.error = Some(format!("Could not read saved runs: {error}")),
+        }
         if self.settings.open_tabs.is_empty() && self.settings.selection.is_none() {
             for scan in scans {
                 scan.detach();
@@ -146,14 +158,22 @@ impl Workspace {
         let roots = self.settings.collections.clone();
         let syntax = self.syntax.clone();
         let binary = self.settings.prefs.hurl_path.clone();
+        let index = self.run_index.clone();
         let task = cx.background_spawn(async move {
             tabs.into_iter()
                 .filter(|t| {
-                    matches!(t.kind, TabKind::Preferences | TabKind::Search)
-                        || roots.contains(&t.root)
+                    matches!(
+                        t.kind,
+                        TabKind::Preferences
+                            | TabKind::Search
+                            | TabKind::VariableFiles
+                            | TabKind::VariableFile
+                    ) || roots.contains(&t.root)
                 })
                 .map(|saved| {
-                    let result = saved.load(&syntax, &binary);
+                    let result = saved
+                        .load(&syntax, &binary)
+                        .map(|tab| (tab, index.read_run(&config, &saved)));
                     (saved, result)
                 })
                 .collect::<Vec<_>>()
@@ -172,20 +192,47 @@ impl Workspace {
                 let prompt = ui.prompt.take();
                 let mut active = None;
                 for (saved, result) in loaded {
-                    if !matches!(saved.kind, TabKind::Preferences | TabKind::Search)
-                        && !ui.settings.collections.contains(&saved.root)
+                    if !matches!(
+                        saved.kind,
+                        TabKind::Preferences
+                            | TabKind::Search
+                            | TabKind::VariableFiles
+                            | TabKind::VariableFile
+                    ) && !ui.settings.collections.contains(&saved.root)
                     {
                         continue;
                     }
-                    match result.and_then(|tab| ui.restore_tab(tab, w, cx)) {
-                        Ok(()) => {
-                            if saved.active {
-                                active = Some(ui.active);
-                            }
-                        }
+                    let previous = ui.tabs.len();
+                    let run = match result.and_then(|(tab, run)| {
+                        ui.restore_tab(tab, w, cx)?;
+                        Ok(run)
+                    }) {
+                        Ok(run) => run,
                         Err(error) => {
                             ui.error = Some(format!(
                                 "Could not restore {}: {error}",
+                                basename(&saved.path)
+                            ));
+                            continue;
+                        }
+                    };
+                    if saved.active {
+                        active = Some(ui.active);
+                    }
+                    // Never overwrite a tab the user already opened or ran during startup.
+                    if ui.tabs.len() == previous {
+                        continue;
+                    }
+                    match run {
+                        Ok(Some((id, run))) => {
+                            let tab = &mut ui.tabs[ui.active];
+                            let folder = ui.folders.get(&tab.root);
+                            tab.restore_run(id, run, folder, w, cx);
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            ui.error = Some(format!(
+                                "Could not restore run for {}: {error}",
                                 basename(&saved.path)
                             ));
                         }
@@ -230,7 +277,10 @@ impl Workspace {
             }
             Restored::Runner(row) => self.preview_runner(&row),
             Restored::Options(row, raw) => self.options(&row, Some(raw), w, cx)?,
-            Restored::Environment(row, name) => self.environment(&row, &name, w, cx)?,
+            Restored::VariableFile(path) => self.edit_variable_file(&path, w, cx)?,
+            Restored::VariableFiles => {
+                self.open_tool("Variable files", Document::VariableFiles, Dirty::default());
+            }
             Restored::Preferences => self.preferences(w, cx)?,
             Restored::Search => self.open_tool("Search", Document::Search, Dirty::default()),
         }

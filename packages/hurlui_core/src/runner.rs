@@ -22,7 +22,7 @@ use base64::Engine;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::hash_map::RandomState;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::hash::BuildHasher;
 use std::io::{ErrorKind, Read, Write};
@@ -54,6 +54,7 @@ pub struct RunRequest {
     pub file: String,
     pub collection: String,
     pub environment: Option<String>,
+    pub variable_files: Vec<String>,
     pub from_entry: Option<u32>,
     pub to_entry: Option<u32>,
     /// Explicit path of the `hurl` binary; searched when empty.
@@ -587,6 +588,10 @@ fn arguments(
                 path.to_string_lossy().into_owned(),
             ]);
         }
+    }
+    for path in &req.variable_files {
+        collection::variable_file_key(Path::new(path))?;
+        args.extend([options::cli(options::VARIABLES_FILE)?, path.clone()]);
     }
     args.extend(options::arguments(&req.options)?);
     args.extend(req.extra_args.split_whitespace().map(str::to_string));
@@ -1180,12 +1185,13 @@ fn read_pipe<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHand
 }
 
 pub fn run(runs: &Runs, secrets: &[KeyValue], req: &RunRequest) -> Result<Value, String> {
-    execute(&runs.register(&req.run_id), secrets, req)
+    execute(&runs.register(&req.run_id), secrets, &HashSet::new(), req)
 }
 
 pub(crate) fn execute(
     cancel: &Registration,
     secrets: &[KeyValue],
+    public: &HashSet<String>,
     req: &RunRequest,
 ) -> Result<Value, String> {
     let hurl = locate("hurl", &req.hurl_path).ok_or_else(|| {
@@ -1215,7 +1221,8 @@ pub(crate) fn execute(
     }
     // Secrets go through the environment: they do not show up in the process
     // list and Hurl redacts them from its logs and reports.
-    for s in secrets {
+    // Hurl applies secrets last. Keep shadowed values in Redaction, not in the child.
+    for s in secrets.iter().filter(|s| !public.contains(&s.name)) {
         cmd.env(format!("HURL_SECRET_{}", s.name), &s.value);
     }
     let started = Instant::now();

@@ -1,4 +1,5 @@
 mod fit;
+mod variables;
 
 use self::fit::Fit;
 use super::{
@@ -14,6 +15,7 @@ use gpui_kit::component::button::{
     Button, ButtonCustomVariant, ButtonGroup, ButtonVariant, ButtonVariants,
 };
 use gpui_kit::component::command::{Command, CommandItem, CommandState};
+use gpui_kit::component::dialog::DialogEntrance;
 use gpui_kit::component::input::{
     Editor, GutterColumn, Input, InputHitArea, Redo, Textarea, TextareaState, Undo,
 };
@@ -565,10 +567,6 @@ fn title(op: Operation) -> &'static str {
         Operation::Move => "Move",
         Operation::Clone => "Duplicate",
         Operation::Delete => "Delete",
-        Operation::NewEnv => "New environment",
-        Operation::CloneEnv => "Duplicate public variables",
-        Operation::RenameEnv => "Rename environment",
-        Operation::DeleteEnv => "Delete environment",
         Operation::Import => "Import cURL",
     }
 }
@@ -581,7 +579,7 @@ fn pairs(ui: &mut Workspace) -> (&mut Vec<Pair>, &Dirty) {
     let rows = match &mut tab.document {
         Document::Environment { rows, .. } => rows,
         Document::Entry(form) => &mut form.pairs[form.section],
-        _ => unreachable!("key/value controls belong to an entry or environment"),
+        _ => unreachable!("key/value controls belong to an entry or variable file"),
     };
     (rows, &tab.dirty)
 }
@@ -747,6 +745,7 @@ fn pair_table(
         .flex_1()
         .gap_1()
         .id("values")
+        .p(px(4.))
         .when_some(form, |panel, form| panel.track_scroll(&form.scroll))
         .overflow_y_scroll()
         .child(
@@ -764,7 +763,9 @@ fn pair_table(
             rows.iter()
                 .enumerate()
                 .filter(|(_, pair)| {
-                    query.is_empty() || pair.name.read(cx).value().to_lowercase().contains(&query)
+                    query.is_empty()
+                        || pair.empty(cx)
+                        || pair.name.read(cx).value().to_lowercase().contains(&query)
                 })
                 .map(|(i, pair)| {
                     let (key_field, value_field) = pair_fields(pair, i, section, cx);
@@ -772,6 +773,15 @@ fn pair_table(
                     let value_field = marked(value_field, pair.value.entity_id(), form, cx);
                     line()
                         .flex_none()
+                        .when_some(
+                            filter.filter(|_| !query.is_empty() && pair.empty(cx)),
+                            |row, filter| {
+                                let filter = filter.clone();
+                                row.on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                    filter.update(cx, |s, cx| s.set_value("", w, cx));
+                                })
+                            },
+                        )
                         .when(!env && pair.empty(cx), |row| unlinked_field(row, cx))
                         .child(div().flex_1().min_w_0().child(key_field.aria_label(name)))
                         .child(
@@ -802,9 +812,7 @@ fn pair_table(
                         })
                         .child(
                             div()
-                                .when(!env && pair.empty(cx) && i + 1 == rows.len(), |d| {
-                                    d.invisible()
-                                })
+                                .when(pair.empty(cx) && i + 1 == rows.len(), |d| d.invisible())
                                 .child(tool(
                                     ("remove", i),
                                     IconName::X,
@@ -820,24 +828,6 @@ fn pair_table(
                         )
                 }),
         )
-        .when(env, |panel| {
-            panel.child(
-                line().child(
-                    button("add-row", "Add row", cx, move |ui, w, cx| {
-                        if let Document::Environment { filter, .. } = &ui.tabs[ui.active].document {
-                            filter.update(cx, |field, cx| field.set_value("", w, cx));
-                        }
-                        let (rows, dirty) = pairs(ui);
-                        let pair = Pair::new("", "", false, dirty, w, cx);
-                        pair.name.update(cx, |field, cx| field.focus(w, cx));
-                        rows.push(pair);
-                        Ok(())
-                    })
-                    .icon(IconName::Plus)
-                    .ghost(),
-                ),
-            )
-        })
 }
 
 fn assertion_table(
@@ -849,6 +839,7 @@ fn assertion_table(
         .flex_1()
         .gap_1()
         .id("assertions")
+        .p(px(4.))
         .when_some(scroll, |panel, scroll| panel.track_scroll(scroll))
         .overflow_y_scroll()
         .child(
@@ -2039,6 +2030,7 @@ impl Workspace {
             let method = method.clone();
             let error = error.clone();
             dialog
+                .entrance(DialogEntrance::Fade)
                 .centered()
                 .width(px(440.))
                 .title(title)
@@ -2083,6 +2075,7 @@ impl Workspace {
             let input = input.clone();
             let error = error.clone();
             dialog
+                .entrance(DialogEntrance::Fade)
                 .centered()
                 .width(px(560.))
                 .title(title(Operation::Import))
@@ -2189,6 +2182,7 @@ impl Workspace {
             let snapshot = snapshot.clone();
             let error = error.clone();
             dialog
+                .entrance(DialogEntrance::Fade)
                 .centered()
                 .title(title)
                 .description(description.clone())
@@ -2516,14 +2510,12 @@ impl Workspace {
         let label = if closing { "Close folder" } else { title(op) };
         let icon = match op {
             Operation::NewRoot => IconName::FolderPlus,
-            Operation::NewEnv => IconName::Plus,
             Operation::Rename => IconName::PenLine,
-            Operation::RenameEnv => IconName::TextCursorInput,
-            Operation::Clone | Operation::CloneEnv => IconName::Copy,
+            Operation::Clone => IconName::Copy,
             Operation::Move => IconName::FolderInput,
             Operation::Import => IconName::Import,
             Operation::Delete if closing => IconName::X,
-            Operation::Delete | Operation::DeleteEnv => IconName::Trash,
+            Operation::Delete => IconName::Trash,
         };
         let id = match index {
             Some(i) => ElementId::from((if closing { "close-folder" } else { label }, i)),
@@ -2542,34 +2534,18 @@ impl Workspace {
             }
             let value = match op {
                 Operation::Rename => basename(&row.path),
-                Operation::RenameEnv => ui
-                    .settings
-                    .active_env
-                    .get(&row.root)
-                    .map(String::as_str)
-                    .unwrap_or_default(),
                 _ => "",
             };
             let input = editor::field(value, "Name", w, cx);
-            let snapshot = if matches!(
-                op,
-                Operation::RenameEnv | Operation::DeleteEnv | Operation::CloneEnv
-            ) {
-                ui.settings.active_env.get(&row.root).cloned()
-            } else {
-                None
-            };
-            if op != Operation::DeleteEnv {
-                input.update(cx, |field, cx| {
-                    field.focus(w, cx);
-                    field.select_all(w, cx);
-                });
-            }
+            input.update(cx, |field, cx| {
+                field.focus(w, cx);
+                field.select_all(w, cx);
+            });
             ui.prompt = Some(Prompt {
                 op,
                 row: row.clone(),
                 input,
-                snapshot,
+                snapshot: None,
             });
             Ok(())
         });
@@ -2853,65 +2829,6 @@ impl Workspace {
                         )
                 }),
             )
-    }
-
-    fn environments(&self, row: &Row, cx: &Cx) -> Div {
-        let root = row.root.clone();
-        let selected = self.settings.active_env.get(&root);
-        let mut panel = line()
-            .gap_0()
-            .child(
-                Icon::new(IconName::Globe)
-                    .small()
-                    .text_color(cx.theme().muted_foreground),
-            )
-            .child(
-                button("no-env", "No environment", cx, move |ui, _, _| {
-                    ui.settings.active_env.remove(&root);
-                    ui.persist();
-                    Ok(())
-                })
-                .ghost()
-                .selected(selected.is_none()),
-            );
-        if let Some(folder) = self.folders.get(&row.root) {
-            for (i, env) in folder.environments.iter().enumerate() {
-                let name = env.name.clone();
-                let root = row.root.clone();
-                panel = panel.child(
-                    button(("env", i), name.clone(), cx, move |ui, _, _| {
-                        ui.settings.active_env.insert(root.clone(), name.clone());
-                        ui.persist();
-                        Ok(())
-                    })
-                    .ghost()
-                    .selected(selected == Some(&env.name)),
-                );
-            }
-        }
-        if selected.is_some() {
-            panel = panel
-                .child(tool(
-                    "edit-env",
-                    IconName::PenLine,
-                    "Edit environment",
-                    cx,
-                    |ui, w, cx| {
-                        let row = ui.selected.clone().ok_or("Select a folder")?;
-                        let name = ui
-                            .settings
-                            .active_env
-                            .get(&row.root)
-                            .ok_or("Select an environment")?
-                            .clone();
-                        ui.environment(&row, &name, w, cx)
-                    },
-                ))
-                .child(Self::operation(row, Operation::RenameEnv, None, cx))
-                .child(Self::operation(row, Operation::CloneEnv, None, cx))
-                .child(Self::operation(row, Operation::DeleteEnv, None, cx));
-        }
-        panel.child(Self::operation(row, Operation::NewEnv, None, cx))
     }
 
     fn folder_method(
@@ -3313,14 +3230,6 @@ impl Workspace {
             );
         }
         if runnable {
-            if self.selected.as_ref().is_none_or(|r| r.root != tab.root) {
-                let env = self
-                    .settings
-                    .active_env
-                    .get(&tab.root)
-                    .map_or("None", String::as_str);
-                tools = tools.child(format!("Environment: {env}"));
-            }
             if matches!(tab.document, Document::Runner) {
                 tools = tools
                     .child(runner_mode_switch(tab.run_mode, cx).disabled(running || self.quitting));
@@ -3419,6 +3328,7 @@ impl Workspace {
         let mut body = column().flex_1().p_3();
         match &tab.document {
             Document::Search => return self.source_view(cx),
+            Document::VariableFiles => return self.variable_files_view(cx),
             Document::File(state) => {
                 let invalid = tab.assist.as_ref().is_some_and(|a| a.error.is_some());
                 let index = tab
@@ -3475,6 +3385,11 @@ impl Workspace {
                 body = body
                     .child(
                         line()
+                            .child(caption("VARIABLE FILE", cx))
+                            .child(div().text_xs().truncate().child(tab.path.clone())),
+                    )
+                    .child(
+                        line()
                             .child(
                                 div().flex_1().child(
                                     Input::new(filter)
@@ -3493,7 +3408,7 @@ impl Workspace {
             }
             Document::Options(_) | Document::Preferences { .. } => {
                 body = body.gap_3().when(!vertical, |d| d.flex_row());
-                let mut config = column().flex_1().id("config").overflow_y_scroll();
+                let mut config = column().flex_1().id("config").p(px(4.)).overflow_y_scroll();
                 let state = match &tab.document {
                     Document::Preferences {
                         path,
@@ -3777,18 +3692,22 @@ impl Workspace {
                 .iter()
                 .map(|(label, icon, _)| CommandItem::new().label(*label).icon(*icon));
             let commands = commands.clone();
-            dialog.width(px(490.)).close_button(false).child(
-                Command::new(&state)
-                    .placeholder("Type a command...")
-                    .aria_label("Command palette")
-                    .items(items)
-                    .max_h(px(294.))
-                    .highlight_matches(true)
-                    .on_confirm(move |index, w, cx| {
-                        w.close_dialog(cx);
-                        focus.dispatch_action(commands[index.row].2.as_ref(), w, cx);
-                    }),
-            )
+            dialog
+                .entrance(DialogEntrance::Fade)
+                .width(px(490.))
+                .close_button(false)
+                .child(
+                    Command::new(&state)
+                        .placeholder("Type a command...")
+                        .aria_label("Command palette")
+                        .items(items)
+                        .max_h(px(294.))
+                        .highlight_matches(true)
+                        .on_confirm(move |index, w, cx| {
+                            w.close_dialog(cx);
+                            focus.dispatch_action(commands[index.row].2.as_ref(), w, cx);
+                        }),
+                )
         });
     }
 
@@ -3818,6 +3737,7 @@ impl Workspace {
         w.open_alert_dialog(cx, move |dialog, w, cx| {
             let outputs = versions.read(cx);
             dialog
+                .entrance(DialogEntrance::Fade)
                 .centered()
                 .width(px(620.))
                 .title(concat!("Hurl UI ", env!("CARGO_PKG_VERSION")))
@@ -3862,9 +3782,8 @@ impl Workspace {
 
     fn change_theme(&mut self, w: &mut Window, cx: &mut Cx) -> Outcome {
         self.settings.prefs.theme = match self.settings.prefs.theme.as_str() {
-            "system" => "dark",
             "dark" => "light",
-            _ => "system",
+            _ => "dark",
         }
         .into();
         self.theme(w, cx);
@@ -3884,20 +3803,21 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Cx) -> impl IntoElement {
-        if let Some(tab) = self
-            .tabs
-            .get_mut(self.active)
-            .filter(|t| t.form().is_some())
-        {
-            let dirty = tab.form_dirty().clone();
-            tab.edit_form().ensure_empty_row(&dirty, window, cx);
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            if let Document::Environment { rows, .. } = &mut tab.document {
+                if editor::needs_row(rows, |row| row.empty(cx)) {
+                    rows.push(Pair::new("", "", false, &tab.dirty, window, cx));
+                }
+            } else if tab.form().is_some() {
+                let dirty = tab.form_dirty().clone();
+                tab.edit_form().ensure_empty_row(&dirty, window, cx);
+            }
         }
         let vertical = self.settings.prefs.layout == "vertical";
         let compact = window.viewport_size().width < px(960.);
         let theme = match self.settings.prefs.theme.as_str() {
             "dark" => IconName::Moon,
-            "light" => IconName::Sun,
-            _ => IconName::Monitor,
+            _ => IconName::Sun,
         };
         let rotation = transition(
             "logo-rotation",
@@ -4004,14 +3924,7 @@ impl Render for Workspace {
                 },
             ))
             .child(div().flex_1().min_w_0())
-            .when_some(self.selected.as_ref(), |bar, row| {
-                bar.child(
-                    line()
-                        .id("environments")
-                        .overflow_x_scroll()
-                        .child(self.environments(row, cx).flex_none()),
-                )
-            })
+            .child(self.variable_selector(cx))
             .child(
                 tool(
                     "layout",
@@ -4046,17 +3959,9 @@ impl Render for Workspace {
             ));
         let mut body = column().size_full().gap_0();
         if let Some(prompt) = &self.prompt {
-            let deleting = prompt.op == Operation::DeleteEnv;
             let moving = prompt.op == Operation::Move;
             let label = title(prompt.op);
-            let target = if matches!(
-                prompt.op,
-                Operation::RenameEnv | Operation::DeleteEnv | Operation::CloneEnv
-            ) {
-                prompt.snapshot.as_deref().unwrap_or_default()
-            } else {
-                &prompt.row.text
-            };
+            let target = &prompt.row.text;
             body = body.child(
                 line()
                     .p_2()
@@ -4082,7 +3987,7 @@ impl Render for Workspace {
                             prompt.snapshot.as_deref().unwrap_or_default()
                         )))
                     })
-                    .when(!deleting && !moving, |r| {
+                    .when(!moving, |r| {
                         r.child(
                             div()
                                 .flex_1()
@@ -4092,9 +3997,7 @@ impl Render for Workspace {
                     .child(
                         button(
                             "confirm",
-                            if deleting {
-                                "Confirm"
-                            } else if moving {
+                            if moving {
                                 "Move"
                             } else if prompt.op == Operation::Rename {
                                 "Rename"
@@ -4106,8 +4009,7 @@ impl Render for Workspace {
                             cx,
                             Workspace::apply,
                         )
-                        .when(deleting, |b| b.danger())
-                        .when(!deleting, |b| b.primary()),
+                        .primary(),
                     )
                     .child(button("dismiss", "Cancel", cx, |ui, _, _| {
                         ui.prompt = None;

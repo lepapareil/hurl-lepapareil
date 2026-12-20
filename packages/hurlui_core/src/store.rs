@@ -174,7 +174,7 @@ pub fn secrets(config_dir: &Path, collection: &str, environment: &str) -> Vec<Ke
 pub fn check_secrets(config_dir: &Path) -> Result<(), String> {
     read_json(&secrets_path(config_dir))
         .map(|_| ())
-        .map_err(|e| format!("{e}. Fix or remove this file before editing environments"))
+        .map_err(|e| format!("{e}. Fix or remove this file before editing variable files"))
 }
 
 pub(crate) fn relocate_folder_secrets(
@@ -193,7 +193,7 @@ pub(crate) fn relocate_folder_secrets(
     for (key, value) in folders.iter() {
         let folder = Path::new(key);
         if folder.starts_with(to) {
-            return Err("The destination already has saved environment secrets".into());
+            return Err("The destination already has saved variable file secrets".into());
         }
         if let Ok(suffix) = folder.strip_prefix(from) {
             let new = if suffix.as_os_str().is_empty() {
@@ -260,12 +260,42 @@ pub fn rename_secrets(
     from: &str,
     to: &str,
 ) -> Result<(), String> {
-    let current = secrets(config_dir, collection, from);
-    if current.is_empty() {
+    move_secrets(config_dir, (collection, from), (collection, to))
+}
+
+pub(crate) fn move_secrets(
+    config_dir: &Path,
+    from: (&str, &str),
+    to: (&str, &str),
+) -> Result<(), String> {
+    let path = secrets_path(config_dir);
+    let Some(mut all) = read_json(&path)? else {
+        return Ok(());
+    };
+    if from == to {
         return Ok(());
     }
-    set_secrets(config_dir, collection, to, Some(&current))?;
-    set_secrets(config_dir, collection, from, None)
+    let folders = all.as_object_mut().ok_or("Invalid secrets file")?;
+    if folders.get(to.0).and_then(|dir| dir.get(to.1)).is_some() {
+        return Err("The destination already has saved secrets".into());
+    }
+    let Some(files) = folders.get_mut(from.0) else {
+        return Ok(());
+    };
+    let files = files.as_object_mut().ok_or("Invalid secrets folder")?;
+    let Some(values) = files.remove(from.1) else {
+        return Ok(());
+    };
+    if files.is_empty() {
+        folders.remove(from.0);
+    }
+    folders
+        .entry(to.0)
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or("Invalid destination secrets folder")?
+        .insert(to.1.into(), values);
+    write_json(&path, &all, true)
 }
 
 #[cfg(test)]

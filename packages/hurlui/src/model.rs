@@ -4,7 +4,7 @@ use hurlui_core::runner::RunRequest;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 pub type Options = Map<String, Value>;
@@ -18,7 +18,10 @@ pub struct Settings {
     pub regex_mode: bool,
     pub selection: Option<SavedSelection>,
     pub prefs: Preferences,
-    pub active_env: HashMap<String, String>,
+    /// Absolute file path -> private folder, or None for a global file.
+    pub variable_files: BTreeMap<String, Option<String>>,
+    pub hidden_variable_files: HashSet<String>,
+    pub selected_variables: HashMap<String, Vec<String>>,
     pub expanded: HashMap<String, bool>,
     pub hide_files: bool,
     pub show_requests: bool,
@@ -43,6 +46,8 @@ pub enum TabKind {
     Runner,
     Options,
     Environment(String),
+    VariableFiles,
+    VariableFile,
     Preferences,
     Search,
 }
@@ -69,7 +74,7 @@ pub struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
-            theme: "system".into(),
+            theme: "light".into(),
             layout: "horizontal".into(),
             hurl_path: String::new(),
             options: Options::new(),
@@ -96,6 +101,31 @@ impl Settings {
         }
         let mut settings: Self = serde_json::from_value(state.clone())
             .map_err(|e| format!("Invalid Hurl UI settings: {e}"))?;
+        if settings.prefs.theme != "dark" {
+            settings.prefs.theme = "light".into();
+        }
+        for tab in &mut settings.open_tabs {
+            if let TabKind::Environment(name) = &tab.kind {
+                hurlui_core::collection::check_name(name)?;
+                tab.path = hurlui_core::collection::environment_file(&tab.root, name)
+                    .to_string_lossy()
+                    .into_owned();
+                tab.root.clear();
+                tab.kind = TabKind::VariableFile;
+            }
+        }
+        if let Some(legacy) = state["activeEnv"].as_object() {
+            for (root, value) in legacy {
+                if let Some(name) = value.as_str().filter(|name| !name.is_empty()) {
+                    hurlui_core::collection::check_name(name)?;
+                    let file = hurlui_core::collection::environment_file(root, name);
+                    settings
+                        .selected_variables
+                        .entry(root.clone())
+                        .or_insert_with(|| vec![file.to_string_lossy().into_owned()]);
+                }
+            }
+        }
         let old = &state["prefs"];
         let values = &mut settings.prefs.options;
         for (key, name) in [
@@ -172,12 +202,50 @@ impl Settings {
             .map_err(|e| e.to_string())
     }
 
+    pub fn variable_available(&self, root: &str, target: &str, file: &str) -> bool {
+        if self.hidden_variable_files.contains(file) {
+            return false;
+        }
+        match self.variable_files.get(file) {
+            Some(None) => true,
+            Some(Some(scope)) => Path::new(target).starts_with(scope),
+            None => Path::new(file).parent().is_some_and(|dir| {
+                let scope = if dir.ends_with(hurlui_core::collection::LEGACY_ENVIRONMENTS_DIR)
+                    && let Some(parent) = dir.parent()
+                    && self
+                        .collections
+                        .iter()
+                        .any(|path| Path::new(path) == parent)
+                {
+                    parent
+                } else {
+                    dir
+                };
+                (scope == Path::new(root)
+                    || self.collections.iter().any(|path| Path::new(path) == scope))
+                    && Path::new(target).starts_with(scope)
+            }),
+        }
+    }
+
+    pub fn active_variables<'a>(
+        &'a self,
+        root: &'a str,
+        target: &'a str,
+    ) -> impl Iterator<Item = &'a String> {
+        self.selected_variables
+            .get(root)
+            .into_iter()
+            .flatten()
+            .filter(move |file| self.variable_available(root, target, file))
+    }
+
     pub fn request(&self, folder: &Collection, file: &str, index: Option<usize>) -> RunRequest {
         let to_entry = index.map(|n| n as u32);
         RunRequest {
             file: file.into(),
             collection: folder.path.clone(),
-            environment: self.active_env.get(&folder.path).cloned(),
+            variable_files: self.active_variables(&folder.path, file).cloned().collect(),
             from_entry: if self.prefs.chain_entries {
                 None
             } else {
@@ -464,6 +532,36 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn variable_files_are_scoped_to_each_file_in_a_folder_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let folder =
+            collection::scan(dir.path(), root, &mut collection::ScanCache::default()).unwrap();
+        let path = |name: &str| dir.path().join(name).display().to_string();
+        let mut settings = Settings::default();
+        settings
+            .variable_files
+            .insert(path("private.env"), Some(path("api")));
+        settings.variable_files.insert(path("global.env"), None);
+        settings
+            .selected_variables
+            .insert(root.into(), vec![path("global.env"), path("private.env")]);
+        let files = |target: &str| {
+            settings
+                .request(&folder, &path(target), None)
+                .variable_files
+        };
+        assert_eq!(
+            files("api/sub/get.hurl"),
+            [path("global.env"), path("private.env")]
+        );
+        assert_eq!(files("api-v2/get.hurl"), [path("global.env")]);
+        assert_eq!(files("get.hurl"), [path("global.env")]);
+        assert!(settings.variable_available("other", "other", &path("global.env")));
+        assert!(!settings.variable_available("other", "other", &path("private.env")));
+    }
+
+    #[test]
     fn legacy_preferences_and_nested_options_apply_to_chained_requests() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("api");
@@ -484,7 +582,7 @@ mod tests {
         .unwrap();
         let root = root.to_str().unwrap();
         store::save_state(dir.path(),&json!({
-            "prefs":{"chainEntries":true,"location":true,"maxTime":12,"options":{"header":["X-D: prefs"]}},
+            "prefs":{"theme":"system","chainEntries":true,"location":true,"maxTime":12,"options":{"header":["X-D: prefs"]}},
             "collections":[root], "activeEnv":{(root):"local"}
         })).unwrap();
         let settings = Settings::load(dir.path()).unwrap();
@@ -492,7 +590,13 @@ mod tests {
             collection::scan(dir.path(), root, &mut collection::ScanCache::default()).unwrap();
         let req = settings.request(&collection, file.to_str().unwrap(), Some(2));
         assert_eq!((req.from_entry, req.to_entry), (None, Some(2)));
-        assert_eq!(req.environment.as_deref(), Some("local"));
+        assert_eq!(settings.prefs.theme, "light");
+        assert_eq!(
+            req.variable_files,
+            [collection::environment_path(root, "local")
+                .display()
+                .to_string()]
+        );
         assert_eq!(req.options["location"], true);
         assert_eq!(req.options["max-time"], "1s");
         assert_eq!(

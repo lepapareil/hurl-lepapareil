@@ -233,7 +233,7 @@ fn form_width(form: &Form, assisted: bool, w: &Window, cx: &App) -> Pixels {
                     .max()
                     .unwrap_or_default();
                 let other = (field(&row.predicate) + px(24.)).max(value) / 0.28;
-                width = width.max(query.max(other) + px(36.));
+                width = width.max(query.max(other) + px(44.));
             }
             width
         }
@@ -249,7 +249,7 @@ fn form_width(form: &Form, assisted: bool, w: &Window, cx: &App) -> Pixels {
                     };
                 column = column.max(name).max(value);
             }
-            column * 2. + px(32.)
+            column * 2. + px(40.)
         }
     };
     let header = if assisted {

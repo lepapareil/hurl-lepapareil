@@ -20,8 +20,8 @@
 use notify::RecommendedWatcher;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
 use std::collections::hash_map::Entry as MapEntry;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -78,11 +78,28 @@ impl Ctx {
         let cancel = self.runs.register(&req.run_id);
         let config = self.config_dir.clone();
         move || {
-            let secrets = match req.environment.as_deref() {
+            let mut secrets = match req.environment.as_deref() {
                 Some(env) if !env.is_empty() => store::secrets(&config, &req.collection, env),
                 _ => vec![],
             };
-            runner::execute(&cancel, &secrets, &req)
+            let mut public = HashSet::new();
+            if !req.variable_files.is_empty() {
+                store::check_secrets(&config)?;
+                for path in &req.variable_files {
+                    for variable in collection::read_variable_file(&config, Path::new(path))? {
+                        if variable.secret {
+                            public.remove(&variable.name);
+                            secrets.push(hurlfile::KeyValue {
+                                name: variable.name,
+                                value: variable.value,
+                            });
+                        } else {
+                            public.insert(variable.name);
+                        }
+                    }
+                }
+            }
+            runner::execute(&cancel, &secrets, &public, &req)
         }
     }
 

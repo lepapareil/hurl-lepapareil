@@ -518,6 +518,97 @@ pub fn parse_variables(text: &str) -> Vec<KeyValue> {
         .collect()
 }
 
+/// The secret store uses the physical folder and stem, not the UI visibility scope.
+pub fn variable_file_key(path: &Path) -> Result<(&str, &str), String> {
+    let parent = path
+        .parent()
+        .filter(|p| p.is_absolute())
+        .ok_or("Choose an absolute path")?;
+    let file = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("Missing file name")?;
+    let name = file.strip_suffix(".env").ok_or("Choose a .env file")?;
+    check_name(file)?;
+    if path.is_symlink()
+        || path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err(format!(
+            "Choose a direct path to a .env file: {}",
+            path.display()
+        ));
+    }
+    let parent = if parent.ends_with(LEGACY_ENVIRONMENTS_DIR)
+        && let Some(root) = parent.parent()
+        && !root.join(file).exists()
+    {
+        root
+    } else {
+        parent
+    };
+    Ok((parent.to_str().ok_or("Invalid folder path")?, name))
+}
+
+pub fn move_variable_file(config_dir: &Path, from: &Path, to: &Path) -> Result<(), String> {
+    let old = variable_file_key(from)?;
+    let new = variable_file_key(to)?;
+    if !from.is_file() {
+        return Err(format!("Not a variable file: {}", from.display()));
+    }
+    move_without_replace(from, to).map_err(|e| io_err(to, e))?;
+    if let Err(error) = store::move_secrets(config_dir, old, new) {
+        move_without_replace(to, from).map_err(|e| format!("{error}; cannot undo move: {e}"))?;
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub fn create_variable_file(config: &Path, path: &Path, copy: Option<&Path>) -> Result<(), String> {
+    let (folder, name) = variable_file_key(path)?;
+    store::check_secrets(config)?;
+    if !store::secrets(config, folder, name).is_empty() {
+        return Err("The destination already has saved secrets".into());
+    }
+    let mut variables = match copy {
+        Some(source) => read_variable_file(config, source)?,
+        None => vec![],
+    };
+    variables.retain(|v| !v.secret);
+    File::create_new(path).map_err(|e| io_err(path, e))?;
+    if !variables.is_empty()
+        && let Err(error) = save_variable_file(config, path, &variables)
+    {
+        fs::remove_file(path).map_err(|e| format!("{error}; cannot undo copy: {e}"))?;
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub fn read_variable_file(config_dir: &Path, path: &Path) -> Result<Vec<Variable>, String> {
+    let (folder, name) = variable_file_key(path)?;
+    let text =
+        read_regular(path, MAX_PARSED_SIZE).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(parse_variables(&text)
+        .into_iter()
+        .map(|kv| Variable {
+            name: kv.name,
+            value: kv.value,
+            secret: false,
+        })
+        .chain(
+            store::secrets(config_dir, folder, name)
+                .into_iter()
+                .map(|kv| Variable {
+                    name: kv.name,
+                    value: kv.value,
+                    secret: true,
+                }),
+        )
+        .collect())
+}
+
 pub fn environments(config_dir: &Path, collection: &str) -> Vec<Environment> {
     let root = Path::new(collection);
     let mut files = environment_files(root);
@@ -531,24 +622,7 @@ pub fn environments(config_dir: &Path, collection: &str) -> Vec<Environment> {
     let mut envs: Vec<Environment> = files
         .into_iter()
         .filter_map(|(name, path)| {
-            let text = read_regular(&path, MAX_PARSED_SIZE).ok()?;
-            let mut variables: Vec<Variable> = parse_variables(&text)
-                .into_iter()
-                .map(|kv| Variable {
-                    name: kv.name,
-                    value: kv.value,
-                    secret: false,
-                })
-                .collect();
-            variables.extend(
-                store::secrets(config_dir, collection, &name)
-                    .into_iter()
-                    .map(|kv| Variable {
-                        name: kv.name,
-                        value: kv.value,
-                        secret: true,
-                    }),
-            );
+            let variables = read_variable_file(config_dir, &path).ok()?;
             Some(Environment {
                 name,
                 path: display(&path),
@@ -606,6 +680,21 @@ pub fn save_environment(
     variables: &[Variable],
 ) -> Result<(), String> {
     check_name(name)?;
+    save_variable_file(config_dir, &environment_path(collection, name), variables)?;
+    let legacy = legacy_environment_path(collection, name);
+    if legacy.is_file() {
+        fs::remove_file(&legacy).map_err(|e| io_err(&legacy, e))?;
+        remove_empty_legacy_dir(collection);
+    }
+    Ok(())
+}
+
+pub fn save_variable_file(
+    config_dir: &Path,
+    path: &Path,
+    variables: &[Variable],
+) -> Result<(), String> {
+    let (collection, name) = variable_file_key(path)?;
     store::check_secrets(config_dir)?;
     let mut text = String::new();
     let mut secrets = vec![];
@@ -631,14 +720,7 @@ pub fn save_environment(
             text.push_str(&format!("{var_name}={}\n", v.value.trim()));
         }
     }
-    let path = environment_path(collection, name);
-    fs::write(&path, text).map_err(|e| io_err(&path, e))?;
-    // Saved at the root: the file of a former version is replaced by it.
-    let legacy = legacy_environment_path(collection, name);
-    if legacy.is_file() {
-        fs::remove_file(&legacy).map_err(|e| io_err(&legacy, e))?;
-        remove_empty_legacy_dir(collection);
-    }
+    fs::write(path, text).map_err(|e| io_err(path, e))?;
     store::set_secrets(config_dir, collection, name, Some(&secrets))
 }
 
@@ -763,13 +845,7 @@ pub fn rename_folder(config_dir: &Path, path: &str, name: &str) -> Result<String
     if !from.is_dir() || from.is_symlink() || config_dir.starts_with(from) {
         return Err(format!("Cannot rename this folder: {path}"));
     }
-    let renamed = rename_path(path, name)?;
-    if let Err(error) = store::relocate_folder_secrets(config_dir, from, Path::new(&renamed)) {
-        move_with_options(Path::new(&renamed), from)
-            .map_err(|e| format!("{error}; cannot undo rename: {e}"))?;
-        return Err(error);
-    }
-    Ok(renamed)
+    relocate_secrets(config_dir, from, rename_path(path, name)?)
 }
 
 /// Check each component below the collection root without following links.
@@ -822,6 +898,26 @@ pub fn move_path(root: &str, path: &str, destination: &str) -> Result<String, St
     }
     let to = new_child(destination, &file_name(from))?;
     move_with_options(from, &to)
+}
+
+pub fn move_with_secrets(
+    config: &Path,
+    root: &str,
+    path: &str,
+    destination: &str,
+) -> Result<String, String> {
+    relocate_secrets(config, Path::new(path), move_path(root, path, destination)?)
+}
+
+fn relocate_secrets(config: &Path, from: &Path, moved: String) -> Result<String, String> {
+    let to = Path::new(&moved);
+    if to.is_dir()
+        && let Err(error) = store::relocate_folder_secrets(config, from, to)
+    {
+        move_with_options(to, from).map_err(|e| format!("{error}; cannot undo move: {e}"))?;
+        return Err(error);
+    }
+    Ok(moved)
 }
 
 fn move_with_options(from: &Path, to: &Path) -> Result<String, String> {

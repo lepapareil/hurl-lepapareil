@@ -231,7 +231,7 @@ Survoler les icônes pour lire leur rôle.
 ### Enregistrement automatique et annulation
 
 Hurl UI enregistre les modifications après **300 ms sans frappe** dans le texte
-brut, les formulaires, les options, les environnements et les préférences.
+brut, les formulaires, les options, les fichiers de variables et les préférences.
 Changer d'onglet, lancer une exécution, fermer un onglet ou quitter l'application
 déclenche l'enregistrement sans attendre. Pendant l'exécution d'un fichier,
 ses modifications sont différées jusqu'à la fin de l'exécution.
@@ -240,7 +240,7 @@ Les flèches **Undo** et **Redo** annulent et rétablissent la saisie frappe
 par frappe, y compris les retours à la ligne, sans attendre l'enregistrement.
 Un collage reste une seule opération. Le texte brut, la sous-vue et les onglets
 de requête d'un même fichier partagent un historique. Les autres fichiers, les options,
-chaque environnement et les préférences ont des historiques distincts.
+chaque fichier de variables et les préférences ont des historiques distincts.
 Fermer puis rouvrir un onglet conserve cet historique. Il reste en mémoire
 et disparaît à la fermeture de l'application.
 
@@ -264,16 +264,26 @@ refuse de fermer un onglet dont l'exécution n'est pas terminée.
 Au démarrage, Hurl UI restaure le filtre de **Folders** et son mode **`.*`**,
 puis défile jusqu'à la dernière ligne sélectionnée si elle est encore visible.
 Les fichiers, requêtes enregistrées, runners et outils (**Preferences**, **Options**,
-**Edit environment** et **Search folders**) retrouvent leur ordre et l'onglet actif.
+**Variable files** et **Search folders**) retrouvent leur ordre et l'onglet actif.
 Une requête est repérée par son numéro dans le fichier actuel : si les entrées
 ont été réordonnées entre deux sessions, vérifier la requête avant l'envoi.
 Les fichiers manquants et entrées disparues n'empêchent pas les autres onglets
-de s'ouvrir. Les runners affichent les fichiers filtrés à l'état **Ready**
-sans relancer les requêtes. Les saisies non appliquées, les résultats de
-recherche et les réponses ne sont pas restaurés.
+de s'ouvrir. Les saisies non appliquées et les résultats de recherche ne sont
+pas restaurés.
+
+Chaque onglet fichier, requête ou runner encore ouvert retrouve sa **dernière
+exécution complète**, réussie ou non, sans renvoyer de requête. Un arrêt ou
+une exécution partielle ne remplace pas ce résultat. Fermer l'onglet supprime
+son résultat enregistré. Sans résultat, le runner affiche les fichiers filtrés
+à l'état **Ready**.
+
+Les rapports et réponses sont enregistrés après masquage dans `runs/`, séparément
+de `state.json`, dans le répertoire de configuration. Ces données ne sont pas
+chiffrées : les réponses peuvent encore contenir des informations privées qui
+ne sont pas déclarées comme secrets.
 
 **Rename** modifie le nom sur disque, y compris celui d'un dossier racine.
-Les onglets ouverts, les options et les environnements suivent le nouveau chemin.
+Les onglets ouverts, les options et les fichiers de variables suivent le nouveau chemin.
 Fermer d'abord les sous-dossiers ouverts séparément comme racines.
 
 Dans **Folders**, faire glisser un fichier ou un sous-dossier sur un
@@ -318,14 +328,16 @@ dans le contenu enregistré des fichiers `.hurl` des dossiers ouverts,
 y compris les dossiers repliés. Saisir du texte puis valider avec `Entrée`.
 La recherche est littérale, sans distinction de casse, et affiche les
 500 premières lignes correspondantes. Cliquer sur un résultat pour ouvrir
-et sélectionner la ligne. Les saisies non appliquées, fichiers d'environnement et
+et sélectionner la ligne. Les saisies non appliquées, fichiers de variables et
 secrets stockés séparément ne sont pas parcourus.
 
 ### Édition assistée du fichier
 
 La largeur de l'éditeur brut s'ajuste à la ligne la plus longue du fichier
 en laissant de la place à droite. Le séparateur reste déplaçable.
-Cliquer sur une ligne Hurl ouvre le formulaire de la requête à droite.
+Cliquer sur une ligne Hurl ou y déplacer le curseur au clavier ouvre le
+formulaire de la requête à droite. Au clavier, le focus reste dans le fichier.
+Sur une ligne vide ou non reconnue, le contour disparaît sans fermer le formulaire.
 Le bouton de disposition ou `Ctrl+J` permet d'empiler le formulaire et la
 réponse ou de les placer côte à côte, sans déplacer le fichier à gauche.
 Le contour rose relie la ligne à ce formulaire. Par exemple,
@@ -368,7 +380,7 @@ indique le nombre de lignes renseignées. Utiliser les chevrons pour choisir une
 suggestion ou saisir directement le texte Hurl :
 
 - **Params** : noms utilisés dans le fichier et exemples de paramètres libres.
-  Les valeurs proposent les variables de l'environnement actif et les captures
+  Les valeurs proposent les variables des fichiers sélectionnés et les captures
   des requêtes précédentes sous la forme `{{nom}}`, jamais leur contenu.
 - **Captures** : nom de variable et expression Hurl, par exemple `jsonpath "$.id"`.
 - **Asserts** : une ligne par assertion, avec expression (filtres compris),
@@ -386,7 +398,7 @@ utiliser l'éditeur de texte.
 ### Éditeur Hurl
 
 Dans un fichier, taper `[` pour proposer les sections, `{{` pour les noms de
-variables de l'environnement actif, ou le début d'une méthode, d'un en-tête
+variables des fichiers sélectionnés, ou le début d'une méthode, d'un en-tête
 ou d'une option dans `[Options]`. Dans `[Captures]` et `[Asserts]`, la
 complétion propose aussi les expressions Hurl, et dans `[Asserts]`, les
 opérateurs. Les suggestions sont locales et
@@ -430,29 +442,46 @@ vide. Les commandes disponibles dépendent de l'onglet actif.
 | `Ctrl+J` | Changer l'orientation des panneaux |
 | `Ctrl+,` | Préférences |
 
-## Environnements et préférences
+## Fichiers de variables et préférences
 
-Un environnement est un fichier `<nom>.env` à la racine du dossier ouvert,
-au format `--variables-file` de Hurl. Le bouton **Secret** conserve la valeur
-hors du dossier. Les secrets sont stockés **en clair** dans `secrets.json`
-(permissions privées sous Unix), puis transmis au processus Hurl par son
-environnement. Ne pas placer de secrets dans les arguments libres, les options
-partagées ou les fichiers versionnés.
+En haut à droite, **Variable files** permet de cocher plusieurs fichiers `.env`.
+La sélection est mémorisée par dossier racine. Les numéros indiquent l'ordre
+d'application : si un nom apparaît dans plusieurs fichiers, le dernier coché
+l'emporte. Décocher puis recocher un fichier pour le placer en dernier.
 
-Dans **Edit environment**, filtrer les variables par nom, sans rechercher
-dans les valeurs. Le compteur de secrets porte sur tout l'environnement.
-L'enregistrement refuse les noms en double, même si le filtre masque l'une
-des lignes. **Duplicate public variables** crée et active un nouvel
-environnement à partir des variables publiques enregistrées ; les secrets
-ne sont pas copiés et un environnement existant n'est jamais remplacé.
+Le bouton **Manage variable files** à côté du sélecteur ouvre la vue de gestion.
+**New variable file** permet de nommer le fichier et de choisir où l'enregistrer ;
+**Open variable file** ouvre un fichier existant. Les fichiers `<nom>.env` à la
+racine d'un dossier ouvert sont également détectés automatiquement.
+
+- **Global** rend le fichier disponible dans tous les dossiers, sans le sélectionner.
+- **Private** limite son utilisation au dossier indiqué et à ses descendants,
+  indépendamment de son emplacement sur disque. Un runner vérifie cette portée
+  pour chaque fichier Hurl, même lors d'une exécution depuis un dossier parent.
+- **Edit** ouvre un tableau filtrable par nom. Une ligne vide apparaît dès la
+  première saisie ; les noms en double sont refusés même si le filtre les masque.
+- Les actions de la ligne permettent de changer la portée, de déplacer ou renommer
+  le fichier et de dupliquer uniquement les variables publiques.
+- **Remove** retire le fichier de l'interface sans toucher au disque. Pour effacer
+  aussi le fichier et ses secrets, cocher l'option correspondante puis confirmer
+  avec **Delete from disk**.
+
+**Secret** conserve la valeur hors du fichier `.env`, **en clair** dans
+`secrets.json` (permissions privées sous Unix). Elle est transmise au processus
+Hurl via `HURL_SECRET_<nom>`. Ne pas placer de secrets dans les arguments libres,
+les options partagées ou les fichiers versionnés.
+
+Le bouton du thème alterne entre **Light** et **Dark**. Le thème par défaut est
+**Light**, y compris pour les anciens profils qui suivaient le système.
 
 La configuration existante est reprise dans `dev.hurlui.desktop` sous le
 répertoire de configuration du système (`$XDG_CONFIG_HOME` ou `~/.config` sous
 Linux, `%APPDATA%` sous Windows, `~/Library/Application Support` sous macOS).
-`state.json` retient les dossiers, les environnements actifs, les préférences,
+`state.json` retient les dossiers, les chemins, portées et sélections de fichiers
+de variables, les préférences,
 l'état de l'arbre (dont le texte du filtre, le mode regex et la sélection)
-et les références des onglets (type, racine, chemin, numéro de requête ou nom
-d'environnement, onglet actif). Un verrou interdit deux instances sur la même configuration ;
+et les références des onglets (type, racine, chemin, numéro de requête, onglet actif).
+Un verrou interdit deux instances sur la même configuration ;
 le deuxième lancement ne ramène pas la première fenêtre au premier plan.
 
 ### Options de hurl
