@@ -158,7 +158,8 @@ fn runner_width(results: &Results, w: &Window, cx: &App) -> Pixels {
         .map(|row| {
             let report = results.reports.get(&row.file);
             if let Some(request) = &row.request {
-                let mut width = px(32.)
+                let mut width = px(40.)
+                    + super::FOLDER_OPEN_SIZE
                     + badge_width(&request.method, w, cx)
                     + text_width(&request.label, small, FontWeight::NORMAL, w, cx);
                 if let Some((entry, call)) = request.exchange

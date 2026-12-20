@@ -179,12 +179,14 @@ Windows. Ce contrôle ne teste pas le pilote graphique.
    **Pretty body** affiche les images, un arbre JSON dépliable (**Tree**) ou
    le JSON indenté (**Formatted**). L'aperçu HTML natif rend notamment les
    titres, paragraphes, listes et tableaux, sans exécuter de JavaScript,
-   ouvrir les liens ni charger les images intégrées au document. Il ne
+   ouvrir les liens ni charger les images intégrées au document. Consulter
+   l'aperçu ne déclenche donc aucune requête réseau supplémentaire. Il ne
    reproduit pas la mise en page CSS d'un navigateur. Les documents HTML de
    plus de 2 Mio ou de plus de 64 niveaux restent en mode texte, tout comme
    les corps tronqués. Les vues brutes utilisent le corps chargé par Hurl UI
    (décompressé si possible) et signalent les corps binaires ou omis. Le statut HTTP
-   et la taille du corps concernent l'échange sélectionné ; **Passed** ou
+   apparaît sur la ligne de l'appel, devant la méthode et l'URL. Comme la taille
+   du corps, il concerne l'échange sélectionné ; **Passed** ou
    **Failed** et la durée concernent l'exécution du fichier. **Call** change
    d'échange HTTP ; **Previous** et **Next** changent de fichier. Dans une réponse
    JSON ou XML, un clic droit permet de copier le JSONPath ou XPath, seul ou sous
@@ -245,13 +247,16 @@ Un clic du milieu ferme l'onglet visé, même inactif. Comme la croix et
 `Ctrl+W`, il demande confirmation uniquement si l'enregistrement échoue et
 refuse de fermer un onglet dont l'exécution n'est pas terminée.
 
-Au démarrage, Hurl UI rouvre les fichiers et les formulaires enregistrés dans
-leur ordre précédent et réactive l'onglet sélectionné s'il existe encore.
+Au démarrage, Hurl UI restaure le filtre de **Folders** et son mode **`.*`**,
+puis défile jusqu'à la dernière ligne sélectionnée si elle est encore visible.
+Les fichiers, requêtes enregistrées, runners et outils (**Preferences**, **Options**,
+**Edit environment** et **Search folders**) retrouvent leur ordre et l'onglet actif.
 Une requête est repérée par son numéro dans le fichier actuel : si les entrées
 ont été réordonnées entre deux sessions, vérifier la requête avant l'envoi.
 Les fichiers manquants et entrées disparues n'empêchent pas les autres onglets
-de s'ouvrir. Aucun envoi n'est déclenché. Les saisies non appliquées,
-les outils et les réponses ne sont pas restaurés.
+de s'ouvrir. Les runners affichent les fichiers filtrés à l'état **Ready**
+sans relancer les requêtes. Les saisies non appliquées, les résultats de
+recherche et les réponses ne sont pas restaurés.
 
 **Rename** modifie le nom sur disque, y compris celui d'un dossier racine.
 Les onglets ouverts, les options et les environnements suivent le nouveau chemin.
@@ -270,7 +275,10 @@ options héritées peuvent changer dans le nouveau dossier.
 
 **Folder run** affiche les fichiers sélectionnés par le filtre à l'état
 **Ready**, avec leurs méthodes HTTP sous chaque nom de fichier, même si
-**Show requests** est désactivé. Cliquer sur **Run** pour démarrer.
+**Show requests** est désactivé. Au survol d'une ligne de requête, l'icône
+**Open request in tab** apparaît à droite du nom. Elle ouvre la requête
+dans un onglet dédié ou réactive son onglet existant,
+sans la lancer ni changer la sélection du runner. Cliquer sur **Run** pour démarrer.
 Modifier le filtre ne change ni l'exécution en cours ni ses résultats :
 le nouveau filtre s'applique au prochain lancement.
 La vue affiche la progression, les réussites, les échecs et la durée écoulée.
@@ -428,8 +436,9 @@ La configuration existante est reprise dans `dev.hurlui.desktop` sous le
 répertoire de configuration du système (`$XDG_CONFIG_HOME` ou `~/.config` sous
 Linux, `%APPDATA%` sous Windows, `~/Library/Application Support` sous macOS).
 `state.json` retient les dossiers, les environnements actifs, les préférences,
-l'état de l'arbre et les références des onglets (dossier racine, chemin, numéro
-éventuel de requête et sélection). Un verrou interdit deux instances sur la même configuration ;
+l'état de l'arbre (dont le texte du filtre, le mode regex et la sélection)
+et les références des onglets (type, racine, chemin, numéro de requête ou nom
+d'environnement, onglet actif). Un verrou interdit deux instances sur la même configuration ;
 le deuxième lancement ne ramène pas la première fenêtre au premier plan.
 
 ### Options de hurl

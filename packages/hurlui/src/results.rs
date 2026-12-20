@@ -51,7 +51,7 @@ pub struct FolderRow {
 }
 
 pub struct FolderRequest {
-    index: usize,
+    pub index: usize,
     pub method: String,
     pub label: String,
     pub exchange: Option<(usize, usize)>,

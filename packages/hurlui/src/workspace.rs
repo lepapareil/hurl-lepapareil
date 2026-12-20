@@ -179,7 +179,6 @@ pub struct Workspace {
     file_help: Option<view::FileHelp>,
     selected: Option<Row>,
     search: Field,
-    regex_mode: bool,
     file_filter: FileFilter,
     source_search: search::Search,
     option_search: Field,
@@ -226,7 +225,7 @@ impl Workspace {
             }
         })
         .detach();
-        let search = editor::field("", settings.filter_hint(), window, cx);
+        let search = editor::field(&settings.filter, settings.filter_hint(), window, cx);
         cx.subscribe_in(&search, window, |ui, _, event, w, cx| match event {
             InputEvent::Change => ui.filter_changed(cx),
             InputEvent::PressEnter { .. } => {
@@ -275,7 +274,6 @@ impl Workspace {
             file_help: None,
             selected: None,
             search,
-            regex_mode: false,
             file_filter: FileFilter::All,
             source_search: search::Search::new(window, cx),
             option_search,
@@ -295,16 +293,20 @@ impl Workspace {
             revisions: HashMap::new(),
         };
         ui.theme(window, cx);
-        ui.restore_tabs(window, cx);
-        cx.observe_self(|ui, _| ui.remember_tabs()).detach();
+        let scans = ui
+            .settings
+            .collections
+            .clone()
+            .into_iter()
+            .map(|path| ui.scan_task(path, window, cx))
+            .collect();
+        ui.restore_session(scans, window, cx);
+        cx.observe_self(|ui, _| ui.remember_session()).detach();
         cx.observe_in(&cx.entity(), window, |ui, _, w, cx| {
             ui.sync_assists(w, cx);
             ui.schedule_edits(w, cx);
         })
         .detach();
-        for path in ui.settings.collections.clone() {
-            ui.scan(path, window, cx);
-        }
         ui.refresh_rows(cx);
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
@@ -392,6 +394,8 @@ impl Workspace {
     }
 
     fn filter_changed(&mut self, cx: &mut Context<Self>) {
+        self.settings.filter = self.search.read(cx).value().to_string();
+        self.persist();
         self.refresh_rows(cx);
         self.tree_scroll.scroll_to_item(0, ScrollStrategy::Top);
         for tab in &mut self.tabs {
@@ -402,12 +406,7 @@ impl Workspace {
     }
 
     fn refresh_rows(&mut self, cx: &mut Context<Self>) {
-        let (rows, filter) = model::rows(
-            &self.settings,
-            &self.folders,
-            &self.search.read(cx).value(),
-            self.regex_mode,
-        );
+        let (rows, filter) = model::rows(&self.settings, &self.folders);
         self.file_filter = filter;
         // A newly created file only appears once its asynchronous scan has finished.
         if let Some(selected) = &self.selected
@@ -549,6 +548,10 @@ impl Workspace {
         if !self.settings.collections.contains(&path) {
             return;
         }
+        self.scan_task(path, window, cx).detach();
+    }
+
+    fn scan_task(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
         self.sequence += 1;
         let id = self.sequence;
         self.scans.insert(path.clone(), id);
@@ -581,7 +584,8 @@ impl Workspace {
                         tab.preview_folder(folder, &ui.file_filter);
                     }
                 }
-                if ui.selected.is_none()
+                if !ui.restoring
+                    && ui.selected.is_none()
                     && ui.prompt.is_none()
                     && ui.tabs.get(ui.active).is_some_and(|t| t.root == path)
                     && ui.opening.is_none()
@@ -590,7 +594,6 @@ impl Workspace {
                 }
             });
         })
-        .detach();
     }
 
     fn reload_changed(&mut self, root: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -694,10 +697,8 @@ impl Workspace {
         self.selected = Some(row.clone());
         self.prompt = None;
         if row.target == Target::Folder {
-            self.open_runner(&row, window, cx);
-            if let Some(folder) = self.folders.get(&row.root) {
-                self.tabs[self.active].preview_folder(folder, &self.file_filter);
-            }
+            self.flush_pending(self.active, window, cx);
+            self.preview_runner(&row);
         } else {
             self.open_file(row, OpenAction::View(None), window, cx);
         }
@@ -845,23 +846,20 @@ impl Workspace {
         {
             return Err("File changed on disk. Reopen it before selecting a request.".into());
         }
-        let row = Row {
-            root: tab.root.clone(),
-            path: tab.path.clone(),
-            target: Target::Entry(index),
-            method: None,
-            text: basename(&tab.path).into(),
-            depth: Path::new(&tab.path).components().count()
-                - Path::new(&tab.root).components().count()
-                + 1,
-        };
+        let row = Row::request(&tab.root, &tab.path, index);
         self.selected = Some(row.clone());
         self.open_file(row, action, window, cx);
         Ok(())
     }
 
-    fn open_runner(&mut self, row: &Row, window: &mut Window, cx: &mut Context<Self>) {
-        self.flush_pending(self.active, window, cx);
+    fn preview_runner(&mut self, row: &Row) {
+        self.show_runner(row);
+        if let Some(folder) = self.folders.get(&row.root) {
+            self.tabs[self.active].preview_folder(folder, &self.file_filter);
+        }
+    }
+
+    fn show_runner(&mut self, row: &Row) {
         let title = format!("{} runner", row.path);
         if !self.activate(&title) {
             self.push(
@@ -886,7 +884,8 @@ impl Workspace {
         if row.target != Target::Folder {
             self.open_file(row.clone(), OpenAction::Run, window, cx);
         } else {
-            self.open_runner(row, window, cx);
+            self.flush_pending(self.active, window, cx);
+            self.show_runner(row);
             if self.tabs[self.active].running.is_none() {
                 self.run_with_mode(mode, window, cx)?;
             }
@@ -979,7 +978,8 @@ impl Workspace {
                 method,
                 ..Entry::default()
             };
-            if !self.search.read(cx).value().is_empty() {
+            if !self.settings.filter.is_empty() {
+                self.settings.filter.clear();
                 self.search
                     .update(cx, |field, cx| field.set_value("", window, cx));
                 for ancestor in Path::new(&parent.path)
@@ -1031,6 +1031,7 @@ impl Workspace {
     fn options(
         &mut self,
         row: &Row,
+        restored: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
@@ -1038,7 +1039,10 @@ impl Workspace {
         if self.activate(&title) {
             return Ok(());
         }
-        let raw = editor::read_options(&row.path)?;
+        let raw = match restored {
+            Some(raw) => raw,
+            None => editor::read_options(&row.path)?,
+        };
         let dirty = Dirty::default();
         let (values, _) = options::parse_file(&raw);
         let doc = Document::Options(dirty.editor(
@@ -1319,18 +1323,27 @@ impl Workspace {
             _ => Target::Folder,
         };
         if !tab.root.is_empty() {
-            let position = |target| {
-                self.rows
-                    .iter()
-                    .position(|r| r.root == tab.root && r.path == tab.path && r.target == target)
-            };
-            if let Some(i) = position(target).or_else(|| position(Target::File)) {
-                self.selected = Some(self.rows[i].clone());
-                self.tree_scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+            if let Some(i) = self.row_index(&tab.root, &tab.path, target) {
+                self.reveal_row(i);
             } else {
                 self.selected = self.rows.iter().find(|r| r.path == tab.root).cloned();
             }
         }
+    }
+
+    fn row_index(&self, root: &str, path: &str, target: Target) -> Option<usize> {
+        let position = |target| {
+            self.rows
+                .iter()
+                .position(|r| r.root == root && r.path == path && r.target == target)
+        };
+        position(target).or_else(|| position(Target::File))
+    }
+
+    fn reveal_row(&mut self, index: usize) {
+        self.selected = Some(self.rows[index].clone());
+        self.tree_scroll
+            .scroll_to_item(index, ScrollStrategy::Nearest);
     }
 
     fn has_runs(&self) -> bool {

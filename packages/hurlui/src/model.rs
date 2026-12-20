@@ -14,6 +14,9 @@ pub type Options = Map<String, Value>;
 pub struct Settings {
     pub collections: Vec<String>,
     pub open_tabs: Vec<SavedTab>,
+    pub filter: String,
+    pub regex_mode: bool,
+    pub selection: Option<SavedSelection>,
     pub prefs: Preferences,
     pub active_env: HashMap<String, String>,
     pub expanded: HashMap<String, bool>,
@@ -26,8 +29,29 @@ pub struct Settings {
 pub struct SavedTab {
     pub root: String,
     pub path: String,
+    #[serde(default)]
+    pub kind: TabKind,
     pub entry: Option<usize>,
     pub active: bool,
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TabKind {
+    #[default]
+    Hurl,
+    Runner,
+    Options,
+    Environment(String),
+    Preferences,
+    Search,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedSelection {
+    pub root: String,
+    pub path: String,
+    pub target: Target,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
@@ -232,7 +256,8 @@ pub fn files(nodes: &[Node], under: &Path, visit: &mut impl FnMut(&str, &[EntryS
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Target {
     Folder,
     File,
@@ -250,6 +275,17 @@ pub struct Row {
 }
 
 impl Row {
+    pub fn request(root: &str, path: &str, index: usize) -> Self {
+        Self {
+            root: root.into(),
+            path: path.into(),
+            target: Target::Entry(index),
+            method: None,
+            text: basename(path).into(),
+            depth: Path::new(path).components().count() - Path::new(root).components().count() + 1,
+        }
+    }
+
     pub fn expanded(&self, settings: &Settings) -> bool {
         settings
             .expanded
@@ -282,18 +318,13 @@ impl FileFilter {
     }
 }
 
-pub fn rows(
-    settings: &Settings,
-    folders: &HashMap<String, Collection>,
-    search: &str,
-    regex_mode: bool,
-) -> (Vec<Row>, FileFilter) {
+pub fn rows(settings: &Settings, folders: &HashMap<String, Collection>) -> (Vec<Row>, FileFilter) {
     let mut rows = Vec::new();
-    let search = search.trim();
+    let search = settings.filter.trim();
     let search = if search.is_empty() {
         None
     } else {
-        let pattern = if regex_mode {
+        let pattern = if settings.regex_mode {
             search.to_owned()
         } else {
             regex::escape(search)

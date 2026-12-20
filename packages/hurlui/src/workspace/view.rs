@@ -43,6 +43,7 @@ type Cx<'a> = Context<'a, Workspace>;
 type Outcome = Result<(), String>;
 const TREE_INDENT: Pixels = px(16.);
 const FOLDER_ROW_HEIGHT: Pixels = px(36.);
+const FOLDER_OPEN_SIZE: Pixels = px(20.);
 
 struct DragLabel(String);
 
@@ -1365,15 +1366,6 @@ fn output(tab: &super::Tab, cx: &Cx) -> Div {
                 }),
             ),
     );
-    if let Some(status) = call.and_then(|c| c["response"]["status"].as_u64()) {
-        let color = match status {
-            200..=299 => passed,
-            300..=399 => cx.theme().info,
-            400..=599 => failed,
-            _ => cx.theme().muted_foreground,
-        };
-        summary = summary.child(badge(format!("HTTP {status}"), color));
-    }
     let (outcome, color) = if results.selected_entry.is_some() && report["cancelled"] != true {
         if results.failed() {
             ("Failed", failed)
@@ -1466,6 +1458,21 @@ fn output(tab: &super::Tab, cx: &Cx) -> Div {
                             Ok(())
                         },
                     ))
+                })
+                .when_some(call["response"]["status"].as_u64(), |row, status| {
+                    let color = match status {
+                        200..=299 => passed,
+                        300..=399 => cx.theme().info,
+                        400..=599 => failed,
+                        _ => cx.theme().muted_foreground,
+                    };
+                    let label = format!("HTTP {status}");
+                    row.child(
+                        badge(label.clone(), color)
+                            .id("call-status")
+                            .test_support()
+                            .aria_label(label),
+                    )
                 })
                 .child(div().flex_1().truncate().child(format!(
                     "{}  {}",
@@ -2382,7 +2389,7 @@ impl Workspace {
                     cx,
                     move |ui, w, cx| {
                         cx.stop_propagation();
-                        ui.options(&target, w, cx)?;
+                        ui.options(&target, None, w, cx)?;
                         ui.prompt = None;
                         ui.selected = Some(target.clone());
                         Ok(())
@@ -2554,7 +2561,7 @@ impl Workspace {
                     .cleanable(true)
                     .suffix(tab_button(
                         button("filter-regex", ".*", cx, |ui, w, cx| {
-                            ui.regex_mode = !ui.regex_mode;
+                            ui.settings.regex_mode = !ui.settings.regex_mode;
                             ui.filter_changed(cx);
                             ui.search.update(cx, |s, cx| s.focus(w, cx));
                             Ok(())
@@ -2562,7 +2569,7 @@ impl Workspace {
                         .ghost()
                         .tooltip("Use regular expression")
                         .accessibility_label("Use regular expression"),
-                        self.regex_mode,
+                        self.settings.regex_mode,
                         cx,
                     ))
                     .aria_label(self.settings.filter_hint()),
@@ -2818,8 +2825,26 @@ impl Workspace {
                 results.selected_entry == Some(entry) && results.call == call
             });
         let label = request.label.clone();
+        let index = request.index;
+        let open = tool(
+            ("folder-open", row),
+            IconName::Maximize2,
+            "Open request in tab",
+            cx,
+            move |ui, w, cx| {
+                cx.stop_propagation();
+                let tab = &ui.tabs[ui.active];
+                let path = std::path::Path::new(&tab.path).join(&tab.results.files[file]);
+                let target = Row::request(&tab.root, &path.to_string_lossy(), index);
+                ui.select(target, w, cx);
+                Ok(())
+            },
+        )
+        .xsmall()
+        .size(FOLDER_OPEN_SIZE);
         line()
             .id(("folder-method", row))
+            .group("folder-method")
             .test_support()
             .aria_label(format!("{} {label}", request.method))
             .aria_selected(selected)
@@ -2834,7 +2859,27 @@ impl Workspace {
                 request.method.clone(),
                 method_color(&request.method, cx),
             ))
-            .child(div().flex_1().truncate().text_xs().child(label.clone()))
+            .child(
+                line()
+                    .flex_1()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id(("folder-label", row))
+                            .test_support()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .child(label.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .invisible()
+                            .group_hover("folder-method", |d| d.visible())
+                            .child(open),
+                    ),
+            )
             .tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx))
             .when_some(request.exchange, |d, exchange| {
                 let entry = &results.reports[&file]["entries"][exchange.0];

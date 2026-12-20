@@ -1,7 +1,7 @@
 use super::{Dirty, Document, Entry, Form, Row, Target, Workspace, basename, editor};
-use crate::model::SavedTab;
+use crate::model::{SavedSelection, SavedTab, TabKind};
 use gpui_kit::component::input::InputEvent;
-use gpui_kit::{AppContext, Context, Window};
+use gpui_kit::{AppContext, Context, Task, Window};
 use hurlui_core::{collection, hurlfile, runner};
 use std::path::Path;
 
@@ -32,27 +32,58 @@ pub(super) fn load(row: &Row, syntax: &runner::Hurlfmt, binary: &str) -> Result<
     })
 }
 
+enum Restored {
+    Hurl(Row, Box<Loaded>),
+    Runner(Row),
+    Options(Row, String),
+    Environment(Row, String),
+    Preferences,
+    Search,
+}
+
 impl SavedTab {
-    fn row(&self) -> Result<Row, String> {
+    fn load(&self, syntax: &runner::Hurlfmt, binary: &str) -> Result<Restored, String> {
+        match self.kind {
+            TabKind::Preferences => return Ok(Restored::Preferences),
+            TabKind::Search => return Ok(Restored::Search),
+            _ => {}
+        }
         let path = Path::new(&self.path);
         let root = Path::new(&self.root);
         collection::check_collection_path(root, path)?;
-        if path == root || !path.is_file() || self.entry == Some(0) {
-            return Err("Invalid saved document".into());
-        }
-        Ok(Row {
+        let target = if path.is_dir() {
+            Target::Folder
+        } else if path != root && path.is_file() && self.entry != Some(0) {
+            self.entry.map_or(Target::File, Target::Entry)
+        } else {
+            return Err("Invalid saved path".into());
+        };
+        let row = Row {
             path: self.path.clone(),
             root: self.root.clone(),
-            target: self.entry.map_or(Target::File, Target::Entry),
+            target,
             method: None,
             text: basename(&self.path).into(),
-            depth: path.components().count() - root.components().count(),
-        })
+            depth: path.components().count() - root.components().count()
+                + usize::from(matches!(target, Target::Entry(_))),
+        };
+        match &self.kind {
+            TabKind::Hurl if target != Target::Folder => {
+                let data = load(&row, syntax, binary)?;
+                Ok(Restored::Hurl(row, Box::new(data)))
+            }
+            TabKind::Runner if target == Target::Folder => Ok(Restored::Runner(row)),
+            TabKind::Options => Ok(Restored::Options(row, editor::read_options(&self.path)?)),
+            TabKind::Environment(name) if path == root => {
+                Ok(Restored::Environment(row, name.clone()))
+            }
+            _ => Err("Invalid saved document".into()),
+        }
     }
 }
 
 impl Workspace {
-    pub(super) fn remember_tabs(&mut self) {
+    pub(super) fn remember_session(&mut self) {
         if self.restoring || self.settings_error.is_some() {
             return;
         }
@@ -61,67 +92,93 @@ impl Workspace {
             .iter()
             .enumerate()
             .filter_map(|(i, tab)| {
-                let entry = match &tab.document {
-                    Document::File(_) => None,
-                    Document::Entry(form) if form.entry.index > 0 => Some(form.entry.index),
-                    _ => return None,
+                let (kind, entry) = match &tab.document {
+                    Document::File(_) => (TabKind::Hurl, None),
+                    Document::Entry(form) if form.entry.index > 0 => {
+                        (TabKind::Hurl, Some(form.entry.index))
+                    }
+                    Document::Entry(_) => return None,
+                    Document::Runner => (TabKind::Runner, None),
+                    Document::Options(_) => (TabKind::Options, None),
+                    Document::Environment { name, .. } => {
+                        (TabKind::Environment(name.clone()), None)
+                    }
+                    Document::Preferences { .. } => (TabKind::Preferences, None),
+                    Document::Search => (TabKind::Search, None),
                 };
                 Some(SavedTab {
                     root: tab.root.clone(),
                     path: tab.path.clone(),
+                    kind,
                     entry,
                     active: self.active == i,
                 })
             })
             .collect();
-        if tabs != self.settings.open_tabs {
+        let selection = self.selected.as_ref().map(|row| SavedSelection {
+            root: row.root.clone(),
+            path: row.path.clone(),
+            target: row.target,
+        });
+        if tabs != self.settings.open_tabs || selection != self.settings.selection {
             self.settings.open_tabs = tabs;
+            self.settings.selection = selection;
             self.persist();
         }
     }
 
-    pub(super) fn restore_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings.open_tabs.is_empty() {
+    pub(super) fn restore_session(
+        &mut self,
+        scans: Vec<Task<()>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.open_tabs.is_empty() && self.settings.selection.is_none() {
+            for scan in scans {
+                scan.detach();
+            }
             return;
         }
         self.restoring = true;
         let mut tabs = self.settings.open_tabs.clone();
         let mut seen = std::collections::HashSet::new();
-        tabs.retain(|t| seen.insert((t.path.clone(), t.entry)));
+        tabs.retain(|t| seen.insert((t.path.clone(), t.kind.clone(), t.entry)));
         let roots = self.settings.collections.clone();
         let syntax = self.syntax.clone();
         let binary = self.settings.prefs.hurl_path.clone();
         let task = cx.background_spawn(async move {
             tabs.into_iter()
-                .filter(|t| roots.contains(&t.root))
+                .filter(|t| {
+                    matches!(t.kind, TabKind::Preferences | TabKind::Search)
+                        || roots.contains(&t.root)
+                })
                 .map(|saved| {
-                    let result = saved
-                        .row()
-                        .and_then(|row| load(&row, &syntax, &binary).map(|loaded| (row, loaded)));
+                    let result = saved.load(&syntax, &binary);
                     (saved, result)
                 })
                 .collect::<Vec<_>>()
         });
         cx.spawn_in(window, async move |this, cx| {
+            // Environments, filtered runners and row positions depend on the scanned trees.
+            for scan in scans {
+                scan.await;
+            }
             let loaded = task.await;
             let _ = this.update_in(cx, |ui, w, cx| {
                 ui.restoring = false;
                 // Do not steal focus from a tab opened while files were loading.
                 let current = (!ui.tabs.is_empty()).then_some(ui.active);
+                let opening = ui.opening.take();
+                let prompt = ui.prompt.take();
                 let mut active = None;
                 for (saved, result) in loaded {
-                    if !ui.settings.collections.contains(&saved.root) {
+                    if !matches!(saved.kind, TabKind::Preferences | TabKind::Search)
+                        && !ui.settings.collections.contains(&saved.root)
+                    {
                         continue;
                     }
-                    match result {
-                        Ok((row, data)) => {
-                            let title = row.tab_title();
-                            if ui.pending.contains_key(&title)
-                                || ui.tabs.iter().any(|t| t.title == title)
-                            {
-                                continue;
-                            }
-                            ui.push_loaded(&row, data, w, cx);
+                    match result.and_then(|tab| ui.restore_tab(tab, w, cx)) {
+                        Ok(()) => {
                             if saved.active {
                                 active = Some(ui.active);
                             }
@@ -134,26 +191,50 @@ impl Workspace {
                         }
                     }
                 }
+                ui.opening = opening;
+                ui.prompt = prompt;
                 if let Some(index) = current.or(active) {
                     ui.active = index;
                 }
-                if ui.opening.is_none()
-                    && current.is_none()
-                    && ui.selected.is_none()
-                    && ui.prompt.is_none()
-                    && ui
-                        .tabs
-                        .get(ui.active)
-                        .is_some_and(|tab| ui.folders.contains_key(&tab.root))
-                {
-                    ui.sync_selection();
-                } else {
-                    ui.tab_scroll.scroll_to_item(ui.active);
+                ui.tab_scroll.scroll_to_item(ui.active);
+                if ui.opening.is_none() && ui.selected.is_none() && ui.prompt.is_none() {
+                    if let Some(i) = ui
+                        .settings
+                        .selection
+                        .as_ref()
+                        .and_then(|s| ui.row_index(&s.root, &s.path, s.target))
+                    {
+                        ui.reveal_row(i);
+                    } else if current.is_none() {
+                        ui.sync_selection();
+                    }
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn restore_tab(
+        &mut self,
+        tab: Restored,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        match tab {
+            Restored::Hurl(row, data) => {
+                let title = row.tab_title();
+                if !self.pending.contains_key(&title) && !self.activate(&title) {
+                    self.push_loaded(&row, *data, w, cx);
+                }
+            }
+            Restored::Runner(row) => self.preview_runner(&row),
+            Restored::Options(row, raw) => self.options(&row, Some(raw), w, cx)?,
+            Restored::Environment(row, name) => self.environment(&row, &name, w, cx)?,
+            Restored::Preferences => self.preferences(w, cx)?,
+            Restored::Search => self.open_tool("Search", Document::Search, Dirty::default()),
+        }
+        Ok(())
     }
 
     pub(super) fn push_loaded(
