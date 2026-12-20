@@ -45,16 +45,41 @@ const TREE_INDENT: Pixels = px(16.);
 const FOLDER_ROW_HEIGHT: Pixels = px(36.);
 const FOLDER_OPEN_SIZE: Pixels = px(20.);
 
-struct DragLabel(String);
+struct DragLabel {
+    text: String,
+    offset_y: Pixels,
+}
+
+struct DragTab(Dirty);
+
+fn tab_drop_zone(slot: usize, after: bool, cx: &Cx) -> Div {
+    div()
+        .h_full()
+        .flex_1()
+        .drag_over::<DragTab>(move |style, _, _, cx| {
+            let style = style.border_color(cx.theme().ring);
+            if after {
+                style.border_r_2()
+            } else {
+                style.border_l_2()
+            }
+        })
+        .on_drop(cx.listener(move |ui, source: &DragTab, _, cx| {
+            ui.move_tab(&source.0, slot);
+            cx.notify();
+        }))
+}
 
 impl Render for DragLabel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .relative()
+            .top(self.offset_y)
             .rounded_md()
             .p_2()
             .bg(cx.theme().sidebar)
             .text_color(cx.theme().foreground)
-            .child(self.0.clone())
+            .child(self.text.clone())
     }
 }
 
@@ -123,6 +148,24 @@ fn run_button(id: impl Into<ElementId>, label: &'static str, cx: &App) -> Button
         )
         .xsmall()
         .size_full()
+}
+
+fn run_mode_buttons(
+    sequential: &'static str,
+    parallel: &'static str,
+    cx: &App,
+) -> [(Button, RunMode); 2] {
+    [
+        (
+            run_button(sequential, "Run sequentially", cx).icon(IconName::ListOrdered),
+            RunMode::Sequential,
+        ),
+        (
+            run_button(parallel, "Run in parallel", cx).icon(IconName::Split),
+            RunMode::Parallel,
+        ),
+    ]
+    .map(|(button, mode)| (button.small().size(px(26.)), mode))
 }
 
 #[derive(Clone, Copy)]
@@ -327,19 +370,10 @@ fn tone(dark: u32, light: u32, cx: &App) -> Hsla {
     rgb(if cx.theme().is_dark() { dark } else { light }).into()
 }
 
-fn method_color(method: &str, cx: &App) -> Hsla {
-    match method {
-        "GET" => cx.theme().success,
-        "POST" => tone(0xffc36e, 0x924600, cx),
-        "PUT" => cx.theme().info,
-        "PATCH" => tone(0xc6a0ff, 0x7236ac, cx),
-        "DELETE" => cx.theme().danger,
-        _ => cx.theme().muted_foreground,
-    }
-}
-
 fn method_badge(method: &str, cx: &App) -> Div {
-    badge(method.to_owned(), method_color(method, cx))
+    let blue = cx.theme().info;
+    badge(method.to_owned(), blue)
+        .bg(cx.theme().background.blend(blue.opacity(0.12)))
         .line_height(px(18.))
         .max_w(px(80.))
         .truncate()
@@ -403,12 +437,7 @@ fn method_field(method: &editor::Field, form: Option<&Form>, cx: &App) -> Div {
         marked(Input::new(method), method.entity_id(), form, cx)
             .id("method")
             .aria_label("Method")
-            .prefix(
-                div()
-                    .rounded_full()
-                    .size(px(7.))
-                    .bg(method_color(&method.read(cx).value(), cx)),
-            )
+            .prefix(div().rounded_full().size(px(7.)).bg(cx.theme().info))
             .suffix(menu),
     )
 }
@@ -2135,26 +2164,9 @@ impl Workspace {
                     cx.stop_propagation();
                     cx.notify();
                 }))
-                .children(
-                    [
-                        (
-                            "run-sequential",
-                            "Run sequentially",
-                            IconName::ListOrdered,
-                            RunMode::Sequential,
-                        ),
-                        (
-                            "run-parallel",
-                            "Run in parallel",
-                            IconName::Split,
-                            RunMode::Parallel,
-                        ),
-                    ]
-                    .map(|(id, label, icon, mode)| {
-                        run_button(id, label, cx)
-                            .icon(icon)
-                            .small()
-                            .size(px(26.))
+                .children(run_mode_buttons("run-sequential", "run-parallel", cx).map(
+                    |(button, mode)| {
+                        button
                             .on_mouse_up(
                                 MouseButton::Left,
                                 cx.listener(move |ui, _, w, cx| {
@@ -2164,8 +2176,8 @@ impl Workspace {
                             .on_click(cx.listener(move |ui, _, w, cx| {
                                 ui.choose_folder_run(mode, w, cx);
                             }))
-                    }),
-                ),
+                    },
+                )),
         )
     }
 
@@ -2706,7 +2718,10 @@ impl Workspace {
                                         row.depth > 0 && !matches!(row.target, Target::Entry(_)),
                                         |d| {
                                             d.on_drag(row.clone(), |source, _, _, cx| {
-                                                cx.new(|_| DragLabel(source.text.clone()))
+                                                cx.new(|_| DragLabel {
+                                                    text: source.text.clone(),
+                                                    offset_y: px(0.),
+                                                })
                                             })
                                         },
                                     )
@@ -2855,10 +2870,7 @@ impl Workspace {
             .gap_2()
             .rounded_md()
             .when(selected, |d| d.bg(cx.theme().ring.opacity(0.14)))
-            .child(badge(
-                request.method.clone(),
-                method_color(&request.method, cx),
-            ))
+            .child(method_badge(&request.method, cx))
             .child(
                 line()
                     .flex_1()
@@ -3212,6 +3224,19 @@ impl Workspace {
                     .get(&tab.root)
                     .map_or("None", String::as_str);
                 tools = tools.child(format!("Environment: {env}"));
+            }
+            if matches!(tab.document, Document::Runner) {
+                tools = tools.children(
+                    run_mode_buttons("runner-sequential", "runner-parallel", cx).map(
+                        |(button, mode)| {
+                            button
+                                .disabled(running || self.quitting)
+                                .on_click(cx.listener(move |ui, _, w, cx| {
+                                    ui.perform(w, cx, |ui, w, cx| ui.run_with_mode(mode, w, cx));
+                                }))
+                        },
+                    ),
+                );
             }
             tools = tools.child(
                 button(
@@ -4019,6 +4044,25 @@ impl Render for Workspace {
                             .id("tabs")
                             .overflow_x_scroll()
                             .track_scroll(&self.tab_scroll)
+                            .on_drag_move::<DragTab>({
+                                let scroll = self.tab_scroll.clone();
+                                move |event, w, _| {
+                                    let p = event.event.position;
+                                    if !event.bounds.contains(&p) {
+                                        return;
+                                    }
+                                    let mut offset = scroll.offset();
+                                    let edge = px(24.);
+                                    let delta = (event.bounds.left() + edge - p.x).max(px(0.))
+                                        - (p.x - event.bounds.right() + edge).max(px(0.));
+                                    offset.x =
+                                        (offset.x + delta).clamp(-scroll.max_offset().x, px(0.));
+                                    if offset != scroll.offset() {
+                                        scroll.set_offset(offset);
+                                        w.refresh();
+                                    }
+                                }
+                            })
                             .children(self.tabs.iter().enumerate().map(|(i, tab)| {
                                 let active = i == self.active;
                                 let icon = match &tab.document {
@@ -4057,9 +4101,15 @@ impl Render for Workspace {
                                 .when_some(icon, |b, icon| {
                                     b.child(icon.id(("tab-icon", i)).test_support())
                                 })
-                                .child(div().max_w(px(180.)).truncate().child(label));
+                                .child(div().max_w(px(180.)).truncate().child(label.clone()));
                                 line()
                                     .id(("tab-strip", i))
+                                    .on_drag(DragTab(tab.dirty.clone()), move |_, offset, _, cx| {
+                                        cx.new(|_| DragLabel {
+                                            text: label.clone(),
+                                            offset_y: offset.y + px(12.),
+                                        })
+                                    })
                                     .on_aux_click(cx.listener(
                                         move |ui, event: &ClickEvent, w, cx| {
                                             if event.is_middle_click() {
@@ -4097,7 +4147,23 @@ impl Render for Workspace {
                                             .xsmall(),
                                         )
                                     })
-                            })),
+                                    .when(cx.has_active_drag(), |d| {
+                                        d.child(
+                                            line()
+                                                .absolute()
+                                                .top_0()
+                                                .bottom_0()
+                                                .left(-px(3.))
+                                                .right(-px(3.))
+                                                .gap_0()
+                                                .child(tab_drop_zone(i, false, cx))
+                                                .child(tab_drop_zone(i + 1, true, cx)),
+                                        )
+                                    })
+                            }))
+                            .when(cx.has_active_drag(), |bar| {
+                                bar.child(tab_drop_zone(self.tabs.len(), false, cx))
+                            }),
                     ),
             );
         }
@@ -4228,5 +4294,13 @@ impl Render for Workspace {
                     }),
             )
             .children(self.folder_run_menu(cx))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(cx.theme().ring),
+            )
     }
 }

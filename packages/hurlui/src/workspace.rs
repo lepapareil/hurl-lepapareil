@@ -1299,6 +1299,31 @@ impl Workspace {
         cx.notify();
     }
 
+    fn move_tab(&mut self, document: &Dirty, slot: usize) {
+        let Some(from) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.dirty.same_document(document))
+        else {
+            return;
+        };
+        // The insertion slot is measured before removing the dragged tab.
+        let to = slot - usize::from(from < slot);
+        if from == to {
+            return;
+        }
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        if self.active == from {
+            self.active = to;
+        } else if from < self.active && self.active <= to {
+            self.active -= 1;
+        } else if to <= self.active && self.active < from {
+            self.active += 1;
+        }
+        self.tab_scroll.scroll_to_item(to);
+    }
+
     fn remove_tab(&mut self, index: usize) {
         self.tabs.remove(index);
         if self.active > index {

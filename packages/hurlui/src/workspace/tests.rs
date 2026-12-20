@@ -1033,6 +1033,75 @@ fn only_chevrons_toggle_folders_and_files(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn drag_tabs_before_and_after_without_switching_documents(cx: &mut TestAppContext) {
+    use gpui_kit::point;
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("list.hurl"), "DELETE https://example.org\n").unwrap();
+    let mut settings = Settings::default();
+    settings
+        .collections
+        .push(dir.path().to_str().unwrap().into());
+    settings.show_requests = true;
+    settings.save(dir.path()).unwrap();
+    let (handle, ui) = mount(dir.path(), cx);
+    for i in 0..3usize {
+        cx.update_window(handle.into(), |_, w, cx| w.click(("file", i), cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.click(("tab", 1usize), cx);
+        let source = w.find(("tab", 0usize)).bounds();
+        let target = w.find(("tab", 2usize)).bounds();
+        w.drag(
+            source.center(),
+            point(target.right() - px(4.), target.center().y),
+            cx,
+        );
+        w.render_frame(cx);
+        assert!(matches!(
+            ui.read(cx).tabs[2].document,
+            super::Document::Runner
+        ));
+        assert_eq!(ui.read(cx).active, 0);
+        assert!(w.find("raw-editor").visible());
+        let source = w.find(("tab", 0usize)).bounds();
+        let target = w.find(("tab", 2usize)).bounds();
+        w.drag(
+            source.center(),
+            point(target.left() + px(4.), target.center().y),
+            cx,
+        );
+        w.render_frame(cx);
+        assert!(matches!(
+            ui.read(cx).tabs[0].document,
+            super::Document::Entry(_)
+        ));
+        assert_eq!(ui.read(cx).active, 1);
+        let source = w.find(("tab", 2usize)).bounds();
+        let target = w.find(("tab", 0usize)).bounds();
+        w.drag(
+            source.center(),
+            point(target.left() + px(4.), target.center().y),
+            cx,
+        );
+        w.render_frame(cx);
+        assert_eq!(ui.read(cx).active, 2);
+        assert_eq!(w.find(("file", 1usize)).selected(), Some(true));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let (_, restored) = mount(dir.path(), cx);
+    cx.read(|cx| {
+        let ui = restored.read(cx);
+        assert_eq!(ui.active, 2);
+        assert!(matches!(ui.tabs[0].document, super::Document::Runner));
+        assert!(matches!(ui.tabs[1].document, super::Document::Entry(_)));
+        assert!(matches!(ui.tabs[2].document, super::Document::File(_)));
+    });
+}
+
+#[gpui_kit::test]
 fn middle_click_closes_the_target_tab_and_protects_invalid_edits(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (handle, ui) = mount(dir.path(), cx);
@@ -2981,6 +3050,19 @@ fn hold_folder_run_chooses_mode_without_starting_the_default(cx: &mut TestAppCon
                 assert!(reports.values().all(|report| report["cancelled"] == true));
             });
         }
+    }
+    for (action, count) in [("runner-parallel", 2), ("runner-sequential", 1)] {
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.click(action, cx);
+            let tab = &ui.read(cx).tabs[0];
+            assert_eq!(tab.running.as_ref().unwrap().active.len(), count);
+            assert_eq!(tab.results.files.len(), 3);
+            assert_eq!(w.find("runner-parallel").disabled(), Some(true));
+            assert_eq!(w.find("runner-sequential").disabled(), Some(true));
+            w.click("stop", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
     }
 }
 

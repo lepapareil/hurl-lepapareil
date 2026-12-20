@@ -113,7 +113,9 @@ Windows. Ce contrôle ne teste pas le pilote graphique.
    d'exécution. Cliquer sur un fichier ouvre l'éditeur. Le chevron déplie
    ou replie la ligne sans ouvrir d'onglet. Les onglets reprennent les icônes
    de l'arborescence : dossier pour le runner, fichier pour l'éditeur brut,
-   méthode HTTP colorée pour une requête. Un trait fin sépare les racines
+   méthode HTTP sur fond bleu clair pour une requête. Les badges de méthode
+   utilisent le même bleu dans l'arborescence, les onglets et le runner.
+   Un trait fin sépare les racines
    ouvertes, même lorsqu'elles portent le même nom. Pour parcourir une longue liste,
    faire glisser la barre de défilement à droite de l'arborescence.
    Pendant une recherche, les résultats
@@ -142,6 +144,9 @@ Windows. Ce contrôle ne teste pas le pilote graphique.
    numérotée) et **Run in parallel** (flèches divergentes). Glisser vers
    une icône puis relâcher, ou relâcher et cliquer sur le mode voulu.
    `Échap` ou un clic extérieur ferme le menu sans lancer d'exécution.
+   Dans l'onglet du runner, les deux mêmes icônes sont accessibles directement
+   à côté de **Run**. Un clic lance le dossier dans le mode choisi, avec le
+   filtre en cours. **Run** conserve le mode séquentiel par défaut.
    Le mode parallèle utilise `--jobs` du dossier, hérité des dossiers parents
    et des préférences, sinon le nombre de processeurs disponibles. Les requêtes
    d'un même fichier restent ordonnées. Les résultats conservent l'ordre
@@ -242,6 +247,11 @@ si sa syntaxe est incorrecte. Si le fichier a changé sur disque, copier
 les modifications locales avant de fermer et rouvrir l'onglet.
 
 ### Onglets et déplacements
+
+Pour réordonner les onglets, maintenir le bouton gauche sur un titre et le
+glisser sur la moitié gauche ou droite d'un autre onglet. Le trait rose
+indique où l'onglet sera inséré. L'onglet actif reste le même et le nouvel
+ordre est conservé au redémarrage.
 
 Un clic du milieu ferme l'onglet visé, même inactif. Comme la croix et
 `Ctrl+W`, il demande confirmation uniquement si l'enregistrement échoue et
