@@ -38,6 +38,7 @@ const CATALOG: &str = include_str!("hurl.json");
 
 // Names (in their option file) of the options used by the runner.
 pub const FROM_ENTRY: &str = "from_entry";
+pub const COLOR: &str = "color";
 pub const NO_COLOR: &str = "no_color";
 pub const NO_OUTPUT: &str = "no_output";
 pub const REPORT_JSON: &str = "report_json";
@@ -63,7 +64,7 @@ const MANAGED: &[&str] = &[
     "verbosity",
     // In conflict with the options of the runner, or changing what `hurl`
     // writes on its standard output and error, which the runner reads.
-    "color",
+    COLOR,
     "include",
     "json",
     "no_pretty",
@@ -428,7 +429,7 @@ mod tests {
             let option = catalog().options.iter().find(|o| o.name == *name);
             assert!(option.is_some_and(|o| o.managed && o.cli), "{name}");
         }
-        let flags = [NO_COLOR, NO_OUTPUT, VERBOSE, VERY_VERBOSE];
+        let flags = [COLOR, NO_COLOR, NO_OUTPUT, VERBOSE, VERY_VERBOSE];
         let valued = [FROM_ENTRY, REPORT_JSON, TO_ENTRY, VARIABLES_FILE];
         for name in flags.iter().chain(&valued) {
             let option = catalog().options.iter().find(|o| o.name == *name).unwrap();

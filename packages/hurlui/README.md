@@ -63,6 +63,10 @@ Utiliser de préférence `hurl` et `hurlfmt` de la même version que Hurl UI.
 L'application les cherche à côté de son exécutable, dans le `PATH`, puis dans
 les répertoires d'installation usuels. **Preferences** permet d'indiquer le
 chemin de `hurl` ; son voisin `hurlfmt` est alors recherché en priorité.
+Au survol, les flèches du logo **Hurl UI** font un demi-tour dans le sens
+horaire, puis reviennent en sens inverse au départ de la souris.
+Cliquer sur le logo en haut à gauche pour afficher les sorties
+complètes de `hurl --version` et `hurlfmt --version` dans une fenêtre modale.
 `hurlui --version` affiche la version sans ouvrir de fenêtre ni accéder au
 profil. Les jobs de packaging vérifient ainsi le chargement du client livré
 dans les archives Linux et macOS, les paquets Debian, le ZIP et l'installation
@@ -72,9 +76,14 @@ Windows. Ce contrôle ne teste pas le pilote graphique.
 
 1. **Open folder** ouvre un ou plusieurs dossiers. **New folder** dans la barre du haut crée
    un dossier dans le répertoire parent choisi. Le filtre porte sur les chemins,
-   les noms, les méthodes et les URL. `Ctrl+P` place le curseur dans le filtre ;
-   `Entrée` ouvre la première requête trouvée, ou le premier fichier si aucune
-   entrée ne correspond. **Refresh** relit l'arborescence.
+   les noms, les méthodes et les URL. Par défaut, le filtre recherche du texte
+   littéral. Activer **`.*`** pour utiliser une expression régulière, par
+   exemple `^(users|orders)$` pour sélectionner deux dossiers et leur contenu.
+   Les deux modes ignorent la casse. Une expression invalide est signalée
+   sous le champ et bloque l'exécution des dossiers.
+   `Ctrl+P` place le curseur dans le filtre ;
+   `Entrée` ouvre la première requête visible ou, à défaut, le premier fichier.
+   **Refresh** relit l'arborescence.
 2. Dans **Folders**, survoler une ligne pour remplacer l'icône du dossier, du
    fichier ou le badge HTTP de la requête par **Run**. Les autres actions apparaissent à droite sans décaler
    le début du nom. Survoler un nom pour lire le chemin complet.
@@ -94,23 +103,41 @@ Windows. Ce contrôle ne teste pas le pilote graphique.
    fichier surligné. Pour ajouter une requête à un fichier existant, cliquer sur
    **New request** (`+`) à droite de son nom.
 
-   Cliquer sur un nom sélectionne le dossier ou ouvre le fichier dans l'éditeur,
-   sans modifier l'arborescence. Seul le chevron déplie ou replie un dossier
-   ou un fichier, sans ouvrir d'onglet. Pendant une recherche, les
-   résultats sont dépliés sans modifier l'état enregistré de l'arborescence.
+   Par défaut, seuls les dossiers et fichiers sont visibles. Dans **View**
+   (icône œil), cocher **Show requests** pour afficher les requêtes sous les
+   fichiers. Décocher **Show files** masque les fichiers et leurs requêtes.
+   Les deux choix sont conservés au redémarrage. Lorsque les fichiers sont
+   visibles, le filtre les retrouve aussi par leurs requêtes masquées.
+
+   Cliquer sur le nom d'un dossier ouvre son **Folder run** sans lancer
+   d'exécution. Cliquer sur un fichier ouvre l'éditeur. Le chevron déplie
+   ou replie la ligne sans ouvrir d'onglet. Les onglets reprennent les icônes
+   de l'arborescence : dossier pour le runner, fichier pour l'éditeur brut,
+   méthode HTTP colorée pour une requête. Un trait fin sépare les racines
+   ouvertes, même lorsqu'elles portent le même nom. Pour parcourir une longue liste,
+   faire glisser la barre de défilement à droite de l'arborescence.
+   Pendant une recherche, les résultats
+   sont dépliés sans modifier l'état enregistré de l'arborescence.
    Cliquer sur une entrée pour ouvrir son formulaire. Le champ de méthode
    propose une liste et accepte aussi la saisie libre. Les actions **Import cURL**,
    **Duplicate request**, **Options**, **Reveal in file manager** et **Delete**
    sont accessibles au survol, sans ouvrir la requête au préalable.
+   Dans **Import cURL**, coller la commande dans la boîte de dialogue, puis
+   cliquer sur **Import**. Les lignes continuées par `\` sont acceptées.
+   En cas d'erreur, corriger la commande sur place ou annuler avec `Échap`.
 3. **Send** enregistre les modifications puis exécute une entrée
    (`--from-entry N --to-entry N`). Avec **Chain**, les entrées précédentes
    sont aussi exécutées, pour réutiliser leurs captures. **Run request** dans
    l'arborescence ouvre ou réactive la requête et lance **Send**. **Run** exécute le
    fichier. Dans l'arborescence, **Run file** ouvre ou réactive l'onglet du
    fichier et exécute toutes ses requêtes, sans déplier ni replier la ligne.
-   Un clic court sur **Run folder** lance à la suite tous les fichiers `.hurl`
-   du dossier et de ses sous-dossiers, même si le dossier est replié, si un
-   filtre est actif ou si un fichier échoue. Maintenir le bouton pendant
+   Un clic court sur **Run folder** lance à la suite les fichiers `.hurl`
+   du dossier et de ses sous-dossiers, même si un fichier échoue. Le filtre
+   limite les deux modes d'exécution aux fichiers correspondants. Si une
+   requête correspond, son fichier entier est joué pour préserver les captures.
+   Replier un dossier ou masquer les fichiers dans **View** ne change pas
+   la sélection. Sans filtre, tous les fichiers sont exécutés.
+   Maintenir le bouton pendant
    500 ms affiche deux icônes au-dessus : **Run sequentially** (liste
    numérotée) et **Run in parallel** (flèches divergentes). Glisser vers
    une icône puis relâcher, ou relâcher et cliquer sur le mode voulu.
@@ -132,13 +159,22 @@ Windows. Ce contrôle ne teste pas le pilote graphique.
    paramètres et les cookies de l'échange sélectionné. La commande cURL du
    rapport Hurl donne les données d'envoi de l'entrée initiale, pas une
    retranscription du corps de chaque redirection.
-5. Dès qu'une réponse HTTP arrive, **Response → Pretty body** s'ouvre, même
-   si un test échoue. Sans réponse ou après annulation, **Tests** présente
-   le diagnostic. Les sous-onglets de **Response**, dans l'ordre, sont :
+5. En cas de réussite, **Response → Pretty body** affiche la réponse HTTP.
+   Hors du runner, en cas d'échec, **Console** s'ouvre à la fin
+   de la sortie colorisée de Hurl. Après annulation, **Tests** présente le
+   diagnostic. Les sous-onglets de **Response**, dans l'ordre, sont :
    **Raw** (version HTTP, statut, en-têtes dont chaque `Set-Cookie`, ligne
    vide puis corps), **Pretty body**, **Raw body** (texte seul sans mise en
    forme), **Headers** (en-têtes reçus uniquement), **Tests**, **Timeline**
    et **Console**.
+
+   Dans **Tests**, survoler un résultat puis cliquer sur la flèche sur fond
+   rose qui remplace le numéro de ligne pour retrouver le champ correspondant.
+   Dans un onglet fichier, le contour rose relie le test à la ligne de
+   l'assertion dans l'éditeur brut, sans ouvrir d'onglet. La sous-vue
+   de requête, si elle est ouverte,
+   affiche la requête correspondante. Dans un onglet requête, le contour
+   rejoint directement le champ du formulaire.
 
    **Pretty body** affiche les images, un arbre JSON dépliable (**Tree**) ou
    le JSON indenté (**Formatted**). L'aperçu HTML natif rend notamment les
@@ -165,12 +201,20 @@ n'ajoute pas la verbosité des préférences, incompatible avec ces captures.
 les intervalles entre appels. Chaque groupe indique le décalage de départ, le total
 et une ligne par phase : DNS, TCP, TLS, préparation, attente du premier octet et
 transfert. Les durées inférieures à une milliseconde sont affichées en microsecondes.
+Survoler le nom d'une phase pour lire son explication, ou sa barre pour
+afficher la durée mesurée. Les phases se suivent sans chevauchement. Les
+barres très courtes occupent au moins 16 pixels pour faciliter le survol :
+la largeur des autres phases est ajustée, sans modifier les durées indiquées.
 Une phase sans mesure est notée **N/A**, sans barre inventée. Cliquer sur un groupe
 puis sur **Details** pour consulter la commande cURL et les mesures brutes de Hurl,
 ou ouvrir **Request**, **Pretty body** ou **Headers** pour cet échange.
 
 Faire glisser les séparateurs pour redimensionner la barre latérale et les
-panneaux de requête et de réponse. La largeur de la barre latérale est mémorisée.
+panneaux de requête et de réponse. Un double-clic sur un séparateur ajuste le
+panneau de gauche (ou celui du haut en vue empilée) à son contenu, en gardant
+de la place pour l'autre panneau. Dans l'explorateur, le calcul prend en compte
+les lignes de l'arborescence dépliée et filtrée, même hors écran.
+La largeur de la barre latérale est mémorisée.
 Survoler les icônes pour lire leur rôle.
 
 ### Enregistrement automatique et annulation
@@ -183,8 +227,8 @@ ses modifications sont différées jusqu'à la fin de l'exécution.
 
 Les flèches **Undo** et **Redo** annulent et rétablissent la saisie frappe
 par frappe, y compris les retours à la ligne, sans attendre l'enregistrement.
-Un collage reste une seule opération. Le texte brut, **Assist** et les onglets de requête
-d'un même fichier partagent un historique. Les autres fichiers, les options,
+Un collage reste une seule opération. Le texte brut, la sous-vue et les onglets
+de requête d'un même fichier partagent un historique. Les autres fichiers, les options,
 chaque environnement et les préférences ont des historiques distincts.
 Fermer puis rouvrir un onglet conserve cet historique. Il reste en mémoire
 et disparaît à la fermeture de l'application.
@@ -224,10 +268,22 @@ options héritées peuvent changer dans le nouveau dossier.
 
 ### Résultats d'un dossier
 
-**Folder run** affiche la progression, les réussites, les échecs et la durée
-cumulée. Chaque ligne indique le chemin relatif du fichier et son état.
-Cliquer sur un fichier terminé pour consulter ses réponses, en-têtes,
-chronologies, tests et traces comme après une exécution individuelle.
+**Folder run** affiche les fichiers sélectionnés par le filtre à l'état
+**Ready**, avec leurs méthodes HTTP sous chaque nom de fichier, même si
+**Show requests** est désactivé. Cliquer sur **Run** pour démarrer.
+Modifier le filtre ne change ni l'exécution en cours ni ses résultats :
+le nouveau filtre s'applique au prochain lancement.
+La vue affiche la progression, les réussites, les échecs et la durée écoulée.
+
+Chaque lancement ouvre **Response → Pretty body**. Le sous-onglet choisi
+ensuite reste sélectionné en passant d'une méthode ou d'un fichier à l'autre,
+même en cas d'échec. Par exemple, ouvrir **Timeline** puis cliquer sur plusieurs
+méthodes pour comparer leurs durées. En cas de redirection, chaque échange a sa
+propre ligne. **Console** conserve la trace du fichier entier. Cliquer sur
+le nom du fichier pour retrouver l'ensemble de ses tests et de ses échanges.
+Dans **Tests**, la flèche ouvre ou réactive le fichier sur la ligne de
+l'assertion. Le contour rose la relie au champ de la sous-vue requête.
+Les résultats restent dans le runner.
 La sélection reste stable pendant que les fichiers suivants s'exécutent.
 **Stop** interrompt le fichier en cours et marque les fichiers restants
 **Skipped**. Les résultats restent disponibles jusqu'à la prochaine exécution
@@ -245,17 +301,23 @@ secrets stockés séparément ne sont pas parcourus.
 
 ### Édition assistée du fichier
 
-Dans un onglet fichier, **Assist** est activé par défaut. Cliquer sur une
-ligne Hurl ouvre le formulaire de la requête à droite, au-dessus de la
-réponse. Le contour rose relie la ligne à ce formulaire. Par exemple,
+La largeur de l'éditeur brut s'ajuste à la ligne la plus longue du fichier
+en laissant de la place à droite. Le séparateur reste déplaçable.
+Cliquer sur une ligne Hurl ouvre le formulaire de la requête à droite.
+Le bouton de disposition ou `Ctrl+J` permet d'empiler le formulaire et la
+réponse ou de les placer côte à côte, sans déplacer le fichier à gauche.
+Le contour rose relie la ligne à ce formulaire. Par exemple,
 cliquer sur la valeur d'un en-tête ouvre **Headers** et place le curseur
 dans cette valeur, même si plusieurs en-têtes ont le même nom.
 L'icône d'agrandissement à droite de l'URL ouvre la requête dans son propre
 onglet, sur la même section. Si cet onglet existe déjà, il est réactivé.
 
 Les modifications du formulaire mettent à jour le texte immédiatement
-et sont enregistrées automatiquement. Cliquer à nouveau sur la ligne entourée pour modifier
-directement le texte, ou désactiver **Assist** pour travailler en texte seul.
+et sont enregistrées automatiquement. Cliquer à nouveau sur la ligne
+entourée pour modifier directement le texte. La bordure du champ suit
+la partie cliquée : par exemple, `status`, `==` ou `200` dans une assertion.
+Changer de section du formulaire ou cliquer sur une ligne de saisie vide
+retire le lien avec la ligne brute sans fermer le formulaire ni la réponse.
 Si une saisie ne peut pas être appliquée, la corriger ou utiliser **Discard
 edit** pour retrouver le dernier texte valide. **Run** dans la barre d'outils
 exécute le fichier en entier après enregistrement. Pour exécuter une requête,
@@ -276,8 +338,12 @@ l'arborescence prennent un fond vert au survol.
 | Captures, Asserts, Expected headers | `[Captures]`, `[Asserts]`, version et statut HTTP, corps et en-têtes attendus |
 | Options | Section `[Options]` de l'entrée |
 
-Ajouter une ligne, puis utiliser les chevrons pour choisir une suggestion ou
-saisir directement le texte Hurl :
+Chaque tableau propose une ligne vide. Dès la première saisie dans l'une de
+ses cellules, une nouvelle ligne apparaît en dessous, sauf dans **Auth** qui
+n'accepte qu'un seul couple utilisateur/mot de passe. Les lignes vides ne
+sont ni comptées ni enregistrées. Une bulle rose sur chaque onglet non vide
+indique le nombre de lignes renseignées. Utiliser les chevrons pour choisir une
+suggestion ou saisir directement le texte Hurl :
 
 - **Params** : noms utilisés dans le fichier et exemples de paramètres libres.
   Les valeurs proposent les variables de l'environnement actif et les captures
@@ -305,8 +371,13 @@ opérateurs. Les suggestions sont locales et
 n'affichent pas les valeurs des variables. Utiliser les flèches et `Entrée`
 pour accepter une suggestion, `Échap` pour fermer la liste.
 
-Les boutons **Fold sections** et **Unfold sections** replient ou déplient les
-sections sans modifier le fichier. La coloration et les suggestions sont des
+Pour consulter l'aide, laisser la souris sur un élément du fichier pendant
+environ une demi-seconde, puis cliquer sur **?**. Par exemple, survoler `201`
+dans `status == 201` affiche une aide sur les codes HTTP et les comparaisons
+possibles. L'aide reste locale et ne modifie pas le fichier. `Ctrl+Espace`
+reste disponible pour demander des complétions pendant la saisie.
+
+La coloration et les suggestions sont des
 aides à la saisie. Dans l'éditeur de fichier, `hurlfmt` vérifie la syntaxe à
 l'ouverture, à l'enregistrement et après 400 ms sans saisie. Le texte
 est transmis sur l'entrée standard, sans exécution HTTP.
@@ -402,7 +473,7 @@ cargo +1.100.0 clippy --locked --manifest-path packages/hurlui/Cargo.toml --work
 Les [tests GPUI Kit](src/workspace/tests.rs) montent la vue de production sans
 serveur graphique, avec un profil temporaire. Ils pilotent les raccourcis, la
 saisie, la recherche, le catalogue d'options, l'enregistrement, les conflits,
-la complétion, le pliage, les diagnostics, l'annulation et le rétablissement, les variables,
+la complétion, l'aide contextuelle, les diagnostics, l'annulation et le rétablissement, les variables,
 l'annulation par onglet, la sélection d'un échange HTTP dans la chronologie,
 les résultats par fichier d'un dossier, la palette, la restauration et
 la confirmation des déplacements. Les tests HTTP

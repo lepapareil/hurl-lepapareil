@@ -63,6 +63,8 @@ pub struct RunRequest {
     pub options: Map<String, Value>,
     /// `none`, `verbose` or `very-verbose`.
     pub verbosity: String,
+    /// Retain Hurl's ANSI styles for the native console.
+    pub color: bool,
     /// Extra command line arguments, whitespace separated.
     pub extra_args: String,
 }
@@ -218,10 +220,36 @@ fn command(program: &Path) -> Command {
     cmd
 }
 
+pub fn version_output(program: &Path) -> Result<String, String> {
+    let out = command(program)
+        .arg("--version")
+        .output()
+        .map_err(|e| format!("{}: {e}", program.display()))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let text = [stdout.trim_end(), stderr.trim_end()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !out.status.success() {
+        return Err(format!("{} ({}): {text}", program.display(), out.status));
+    }
+    if text.is_empty() {
+        return Err(format!(
+            "{} returned no version information",
+            program.display()
+        ));
+    }
+    Ok(text)
+}
+
 pub fn version(program: &Path) -> Option<String> {
-    let out = command(program).arg("--version").output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    text.lines().next().map(|l| l.trim().to_string())
+    version_output(program)
+        .ok()?
+        .lines()
+        .next()
+        .map(|l| l.trim().to_string())
 }
 
 pub fn app_info(hurl_path: &str) -> Value {
@@ -531,7 +559,11 @@ fn arguments(
         options::cli(options::REPORT_JSON)?,
         report_dir.to_string_lossy().into_owned(),
         options::cli(options::NO_OUTPUT)?,
-        options::cli(options::NO_COLOR)?,
+        options::cli(if req.color {
+            options::COLOR
+        } else {
+            options::NO_COLOR
+        })?,
     ];
     // Hurl refuses immediate verbose logging before a `redact` capture is evaluated.
     if !redacted_capture {
@@ -704,6 +736,26 @@ impl Redaction {
             }
         }
     }
+}
+
+/// Extract the visible text and the byte offsets of Hurl's SGR style changes.
+/// Terminal control sequences are never executed by the UI.
+pub fn console_text(trace: &str, mut style: impl FnMut(usize, &str)) -> String {
+    let mut plain = String::with_capacity(trace.len());
+    let mut parts = trace.split('\x1b');
+    plain.push_str(parts.next().unwrap_or_default());
+    for part in parts {
+        if let Some(params) = part.strip_prefix('[') {
+            let rest = params.trim_start_matches(|c: char| c.is_ascii_digit() || c == ';');
+            if let Some(text) = rest.strip_prefix('m') {
+                style(plain.len(), &params[..params.len() - rest.len()]);
+                plain.push_str(text);
+                continue;
+            }
+        }
+        plain.push_str(part);
+    }
+    plain
 }
 
 /// Whether this line was written by `bounded_output` where it dropped output:
@@ -1151,6 +1203,9 @@ pub(crate) fn execute(
     let args = arguments(req, report_dir, redacted_capture)?;
     let mut redaction = Redaction::new(secrets, &args, redacted_capture)?;
     let mut cmd = command(&hurl);
+    if req.color {
+        cmd.env_remove("NO_COLOR");
+    }
     cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1191,7 +1246,7 @@ pub(crate) fn execute(
     };
     let duration = started.elapsed().as_millis() as u64;
 
-    let mut errors = error_lines(&stderr);
+    let mut errors = error_lines(&console_text(&stderr, |_, _| {}));
     let report = read_report(report_dir, &source, &errors, &mut redaction);
     if report.is_none() {
         redaction.prepare();
@@ -1205,6 +1260,14 @@ pub(crate) fn execute(
         .collect::<Vec<_>>()
         .join(" ");
     redaction.mask(&mut stderr);
+    if !redaction.values.is_empty() && stderr.contains('\x1b') {
+        // A style boundary can split a secret. In that case keep only the masked plain trace.
+        let mut plain = console_text(&stderr, |_, _| {});
+        if redaction.values.iter().any(|secret| plain.contains(secret)) {
+            redaction.mask(&mut plain);
+            stderr = plain;
+        }
+    }
     redaction.mask(&mut errors);
     let exit_code = status.and_then(|s| s.code());
     let (success, entries) = match report {

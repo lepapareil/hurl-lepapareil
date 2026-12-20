@@ -1,9 +1,10 @@
-use hurlui_core::collection::{Collection, Node};
+use hurlui_core::collection::{Collection, EntrySummary, Node};
 use hurlui_core::options;
 use hurlui_core::runner::RunRequest;
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 pub type Options = Map<String, Value>;
@@ -16,6 +17,8 @@ pub struct Settings {
     pub prefs: Preferences,
     pub active_env: HashMap<String, String>,
     pub expanded: HashMap<String, bool>,
+    pub hide_files: bool,
+    pub show_requests: bool,
     pub sidebar_width: Option<f32>,
 }
 
@@ -54,6 +57,14 @@ impl Default for Preferences {
 }
 
 impl Settings {
+    pub fn filter_hint(&self) -> &'static str {
+        if self.hide_files {
+            "Filter folders"
+        } else {
+            "Filter files and requests"
+        }
+    }
+
     pub fn load(config: &Path) -> Result<Self, String> {
         let state = hurlui_core::store::load_state(config)?;
         if state.is_null() {
@@ -152,6 +163,7 @@ impl Settings {
             hurl_path: self.prefs.hurl_path.clone(),
             options: self.options_for(folder, file),
             verbosity: self.prefs.verbosity.clone(),
+            color: true,
             extra_args: self.prefs.extra_args.clone(),
             ..Default::default()
         }
@@ -208,12 +220,12 @@ pub fn update_options(folder: &mut Collection, path: &str, values: Options) {
     }
 }
 
-pub fn files(nodes: &[Node], under: &Path, result: &mut Vec<String>) {
+pub fn files(nodes: &[Node], under: &Path, visit: &mut impl FnMut(&str, &[EntrySummary])) {
     for node in nodes {
         match node {
-            Node::Folder { children, .. } => files(children, under, result),
-            Node::File { path, .. } if Path::new(path).starts_with(under) => {
-                result.push(path.clone());
+            Node::Folder { children, .. } => files(children, under, visit),
+            Node::File { path, entries, .. } if Path::new(path).starts_with(under) => {
+                visit(path, entries);
             }
             _ => {}
         }
@@ -238,6 +250,14 @@ pub struct Row {
 }
 
 impl Row {
+    pub fn expanded(&self, settings: &Settings) -> bool {
+        settings
+            .expanded
+            .get(&self.path)
+            .copied()
+            .unwrap_or(self.depth == 0 || self.target == Target::File)
+    }
+
     pub fn tab_title(&self) -> String {
         match self.target {
             Target::Entry(index) => format!("{} #{index}", self.path),
@@ -246,9 +266,44 @@ impl Row {
     }
 }
 
-pub fn rows(settings: &Settings, folders: &HashMap<String, Collection>, search: &str) -> Vec<Row> {
+pub enum FileFilter {
+    All,
+    Matching(HashMap<String, HashSet<String>>),
+    Invalid(String),
+}
+
+impl FileFilter {
+    pub fn includes(&self, root: &str, path: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Matching(roots) => roots.get(root).is_some_and(|paths| paths.contains(path)),
+            Self::Invalid(_) => false,
+        }
+    }
+}
+
+pub fn rows(
+    settings: &Settings,
+    folders: &HashMap<String, Collection>,
+    search: &str,
+    regex_mode: bool,
+) -> (Vec<Row>, FileFilter) {
     let mut rows = Vec::new();
-    let search = search.trim().to_lowercase();
+    let search = search.trim();
+    let search = if search.is_empty() {
+        None
+    } else {
+        let pattern = if regex_mode {
+            search.to_owned()
+        } else {
+            regex::escape(search)
+        };
+        match RegexBuilder::new(&pattern).case_insensitive(true).build() {
+            Ok(regex) => Some(regex),
+            Err(e) => return (rows, FileFilter::Invalid(e.to_string())),
+        }
+    };
+    let mut paths = HashMap::new();
     for root in &settings.collections {
         let folder = folders.get(root);
         let text = match folder {
@@ -264,12 +319,37 @@ pub fn rows(settings: &Settings, folders: &HashMap<String, Collection>, search: 
             depth: 0,
         });
         if let Some(folder) = folder
-            && (!search.is_empty() || *settings.expanded.get(root).unwrap_or(&true))
+            && (search.is_some() || *settings.expanded.get(root).unwrap_or(&true))
         {
-            children(&mut rows, settings, root, &folder.children, &search, 1);
+            let matched = search.as_ref().is_none_or(|re| re.is_match(&folder.name));
+            let first = rows.len();
+            children(
+                &mut rows,
+                settings,
+                root,
+                &folder.children,
+                search.as_ref(),
+                1,
+                matched,
+            );
+            if search.is_some() {
+                // Collect before applying View, keeping overlapping roots independent.
+                let files = rows[first..]
+                    .iter()
+                    .filter(|r| r.target == Target::File)
+                    .map(|r| r.path.clone())
+                    .collect();
+                paths.insert(root.clone(), files);
+            }
         }
     }
-    rows
+    if search.is_none() {
+        return (rows, FileFilter::All);
+    }
+    if settings.hide_files {
+        rows.retain(|r| r.target == Target::Folder);
+    }
+    (rows, FileFilter::Matching(paths))
 }
 
 fn children(
@@ -277,13 +357,17 @@ fn children(
     settings: &Settings,
     root: &str,
     nodes: &[Node],
-    search: &str,
+    search: Option<&Regex>,
     depth: usize,
+    parent_matches: bool,
 ) {
     for node in nodes {
+        if settings.hide_files && search.is_none() && matches!(node, Node::File { .. }) {
+            continue;
+        }
         let path = node_path(node);
-        let show = !search.is_empty() || settings.expanded.get(path) == Some(&true);
-        let matches = path.to_lowercase().contains(search);
+        let mut matches = parent_matches
+            || search.is_none_or(|re| re.is_match(path) || re.is_match(basename(path)));
         let at = rows.len();
         rows.push(Row {
             root: root.into(),
@@ -297,12 +381,12 @@ fn children(
                 Target::Folder
             },
         });
-        if show {
+        if search.is_some() || rows[at].expanded(settings) {
             match node {
                 Node::Folder {
                     children: nested, ..
-                } => children(rows, settings, root, nested, search, depth + 1),
-                Node::File { entries, .. } => {
+                } => children(rows, settings, root, nested, search, depth + 1, matches),
+                Node::File { entries, .. } if settings.show_requests || !matches => {
                     for entry in entries {
                         let label = if entry.name.is_empty() {
                             &entry.url
@@ -310,11 +394,17 @@ fn children(
                             &entry.name
                         };
                         if matches
-                            || format!("{} {label}", entry.method)
-                                .to_lowercase()
-                                .contains(search)
-                            || entry.url.to_lowercase().contains(search)
+                            || search.is_some_and(|re| {
+                                re.is_match(&entry.method)
+                                    || re.is_match(label)
+                                    || re.is_match(&entry.url)
+                                    || re.is_match(&format!("{} {label}", entry.method))
+                            })
                         {
+                            if !settings.show_requests {
+                                matches = true;
+                                break;
+                            }
                             rows.push(Row {
                                 root: root.into(),
                                 path: path.into(),
@@ -326,6 +416,7 @@ fn children(
                         }
                     }
                 }
+                Node::File { .. } => {}
             }
         }
         if !matches && rows.len() == at + 1 {

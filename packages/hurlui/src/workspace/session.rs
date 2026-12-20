@@ -182,16 +182,14 @@ impl Workspace {
                     .iter_mut()
                     .find(|tab| matches!(&tab.document, Document::File(state) if state == editor));
                 if let Some(tab) = tab {
-                    if tab
-                        .assist
-                        .as_ref()
-                        .is_some_and(|a| a.source != editor.read(cx).value())
+                    if let Some(assist) = &tab.assist
+                        && assist.source != editor.read(cx).value()
                     {
                         let state = editor.read(cx);
                         tab.assist = super::assist::Assist::from_line(
                             state.value(),
                             state.cursor_position().line as usize,
-                            None,
+                            super::assist::FieldTarget::Section(assist.linked),
                             w,
                             cx,
                         );

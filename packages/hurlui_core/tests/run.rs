@@ -189,7 +189,7 @@ fn masks_echoed_secrets_and_hides_unfiltered_capture_bodies() {
     );
     let result = fx.run(
         &file,
-        json!({"extraArgs":"--secret api_key=extra-test-key --secret=query_key=a+b/c", "verbosity":"very-verbose"}),
+        json!({"extraArgs":"--secret api_key=extra-test-key --secret=query_key=a+b/c", "verbosity":"very-verbose", "color":true}),
     );
     assert_eq!(result["success"], true);
     let entry = &result["entries"][0];
@@ -202,6 +202,9 @@ fn masks_echoed_secrets_and_hides_unfiltered_capture_bodies() {
     assert!(!result.to_string().contains("extra-test-key"));
     assert!(!result.to_string().to_lowercase().contains("a%2bb%2fc"));
     assert!(!result.to_string().contains("dXNlcjpzM2NyM3QtdmFsdWU="));
+    let console = runner::console_text(result["stderr"].as_str().unwrap(), |_, _| {});
+    assert!(console.contains("* Executing entry 1"));
+    assert!(!console.contains("s3cr3t-value") && !console.contains("extra-test-key"));
 
     let file = fx.file("capture", "GET {{base_url}}/echo\nHTTP 200\n[Captures]\nkey: jsonpath \"$.other\" redact # kept private\n");
     let result = fx.run(&file, json!({}));

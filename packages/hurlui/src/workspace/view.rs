@@ -1,18 +1,25 @@
+mod fit;
+
+use self::fit::Fit;
 use super::{
-    ChangeTheme, CloseTab, CopyPath, CopyQuery, Document, FindRequest, FindSource, Open,
-    OpenAction, Operation, Preferences, Prompt, Row, RunMode, Save, SendRequest, ShowCommands,
-    StopRun, Target, ToggleLayout, ToggleSidebar, Workspace, basename, editor,
+    ChangeTheme, CloseTab, CopyPath, CopyQuery, Document, FileFilter, FindRequest, FindSource,
+    Open, OpenAction, Operation, Preferences, Prompt, Row, RunMode, Save, SendRequest,
+    ShowCommands, StopRun, Target, ToggleLayout, ToggleSidebar, Workspace, basename, editor,
 };
 use crate::editor::{Dirty, Form, Pair, SECTIONS};
 use crate::results::{self, PANES, Pane, Preview, Results};
 use gpui_kit::assets::IconName;
-use gpui_kit::base::TestSupportExt;
+use gpui_kit::base::{TestSupportExt, Transition, transition};
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariant, ButtonVariants};
 use gpui_kit::component::command::{Command, CommandItem, CommandState};
-use gpui_kit::component::input::{Editor, GutterColumn, Input, InputHitArea, Redo, Textarea, Undo};
+use gpui_kit::component::input::{
+    Editor, GutterColumn, Input, InputHitArea, Redo, Textarea, TextareaState, Undo,
+};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
-use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel, v_resizable};
+use gpui_kit::component::popover::Popover;
+use gpui_kit::component::resizable::resizable_panel;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::tree::tree;
@@ -21,20 +28,21 @@ use gpui_kit::prelude::{
     FluentBuilder, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled,
 };
 use gpui_kit::{
-    Action, App, AppContext, ClickEvent, ClipboardItem, Context, Div, ElementId, Focusable,
-    FontWeight, Hsla, IntoElement, MouseButton, Pixels, Render, SharedString, StyledImage, Window,
-    canvas, div, img, point, px, relative, rgb, uniform_list,
+    Action, Anchor, App, AppContext, ClickEvent, ClipboardItem, Context, Div, ElementId, EntityId,
+    Focusable, FontWeight, Hsla, IntoElement, MouseButton, MouseMoveEvent, Pixels, Point, Render,
+    SharedString, StyledImage, Window, canvas, div, img, point, px, relative, rgb, uniform_list,
 };
 use hurlui_core::{
     collection,
     hurlfile::{self, Entry},
-    options,
+    options, runner,
 };
 use std::rc::Rc;
 
 type Cx<'a> = Context<'a, Workspace>;
 type Outcome = Result<(), String>;
 const TREE_INDENT: Pixels = px(16.);
+const FOLDER_ROW_HEIGHT: Pixels = px(36.);
 
 struct DragLabel(String);
 
@@ -77,6 +85,16 @@ fn button(
     action(id, cx, f).label(text)
 }
 
+fn tab_button(button: Button, selected: bool, cx: &App) -> Button {
+    button
+        .compact()
+        .aria_selected(selected)
+        .selected(selected)
+        .when(selected, |button| {
+            button.custom(ButtonCustomVariant::new(cx).active(cx.theme().ring.opacity(0.14)))
+        })
+}
+
 fn tool(
     id: impl Into<ElementId>,
     icon: IconName,
@@ -106,12 +124,24 @@ fn run_button(id: impl Into<ElementId>, label: &'static str, cx: &App) -> Button
         .size_full()
 }
 
-fn gutter_runs(code: &editor::Code, lines: Rc<[usize]>, cx: &Cx) -> impl IntoElement {
+#[derive(Clone, Copy)]
+enum GutterAction {
+    Run,
+    Assertion,
+}
+
+fn gutter_actions(
+    code: &editor::Code,
+    lines: Rc<[usize]>,
+    action: GutterAction,
+    cx: &Cx,
+) -> impl IntoElement {
     let code = code.clone();
-    let run = Rc::new(cx.listener(|ui, &index: &usize, w, cx| {
+    let select = Rc::new(cx.listener(move |ui, &index: &usize, w, cx| {
         cx.stop_propagation();
-        ui.perform(w, cx, |ui, w, cx| {
-            ui.open_raw_request(index, OpenAction::Run, w, cx)
+        ui.perform(w, cx, |ui, w, cx| match action {
+            GutterAction::Run => ui.open_raw_request(index + 1, OpenAction::Run, w, cx),
+            GutterAction::Assertion => ui.go_to_test(index, w, cx),
         });
     }));
     canvas(
@@ -125,7 +155,7 @@ fn gutter_runs(code: &editor::Code, lines: Rc<[usize]>, cx: &Cx) -> impl IntoEle
             if start == end {
                 return Vec::new();
             }
-            // The gutter also contains folding controls and a gap. Only cover the digits.
+            // Exclude the gap between the line numbers and the text.
             let width = (0..f32::from(state.line_number_width()).ceil() as usize)
                 .rev()
                 .find(|&x| {
@@ -148,7 +178,7 @@ fn gutter_runs(code: &editor::Code, lines: Rc<[usize]>, cx: &Cx) -> impl IntoEle
                     (width > px(0.)
                         && row.top() >= viewport.top()
                         && row.top() + height <= viewport.bottom())
-                    .then_some((i + 1, line, row))
+                    .then_some((i, line, row))
                 })
                 .collect::<Vec<_>>();
             let mut elements = Vec::with_capacity(visible.len());
@@ -157,26 +187,71 @@ fn gutter_runs(code: &editor::Code, lines: Rc<[usize]>, cx: &Cx) -> impl IntoEle
                 .editor_gutter_background
                 .or(style.editor_background)
                 .unwrap_or_else(|| cx.theme().input_background());
+            let digit_width = if matches!(action, GutterAction::Assertion) {
+                let mut font = w.text_style().font();
+                font.family = cx.theme().mono_font_family.clone();
+                let system = w.text_system();
+                system.layout_width(system.resolve_font(&font), cx.theme().mono_font_size, '0')
+            } else {
+                px(0.)
+            };
             for (index, line, row) in visible {
-                let run = run.clone();
-                let button = run_button(("raw-run", line), "Run request", cx)
-                    .on_click(move |_, w, cx| run(&index, w, cx));
+                let select = select.clone();
+                let (id, button) = match action {
+                    GutterAction::Run => (
+                        "raw-method",
+                        run_button(("raw-run", line), "Run request", cx),
+                    ),
+                    GutterAction::Assertion => (
+                        "test-row",
+                        Button::new(("go-to-assert", line))
+                            .custom(
+                                ButtonCustomVariant::new(cx)
+                                    .hover(cx.theme().ring)
+                                    .hover_foreground(cx.theme().background)
+                                    .active(cx.theme().ring.opacity(0.7)),
+                            )
+                            .icon(IconName::ArrowLeft)
+                            .xsmall()
+                            .size_full()
+                            .tooltip("Go to assertion")
+                            .accessibility_label("Go to assertion"),
+                    ),
+                };
+                let button = button.on_click(move |_, w, cx| select(&index, w, cx));
+                let control = match action {
+                    GutterAction::Run => button.into_any_element(),
+                    GutterAction::Assertion => {
+                        // GPUI right-aligns the number, not the entire gutter column.
+                        let digits = (line + 1).ilog10() as usize + 1;
+                        let center = width - digit_width * digits / 2.;
+                        div()
+                            .absolute()
+                            .left(center - height / 2.)
+                            .size(height)
+                            .rounded_md()
+                            .bg(cx.theme().ring.opacity(0.24))
+                            .child(button)
+                            .into_any_element()
+                    }
+                };
                 let mut overlay = div()
-                    .id(("raw-method", line))
+                    .id((id, line))
                     .test_support()
-                    .group("raw-method")
+                    .group(id)
                     .size_full()
                     .child(
                         div()
                             .invisible()
-                            .group_hover("raw-method", |d| d.visible())
+                            .group_hover(id, |d| d.visible())
                             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
                             })
                             .w(width)
                             .h(height)
+                            .relative()
                             .bg(gutter_bg)
-                            .child(button),
+                            .child(control),
                     )
                     .into_any_element();
                 overlay.prepaint_as_root(row.origin, row.size.into(), w, cx);
@@ -192,6 +267,38 @@ fn gutter_runs(code: &editor::Code, lines: Rc<[usize]>, cx: &Cx) -> impl IntoEle
     )
     .absolute()
     .inset_0()
+}
+
+fn longest_line(source: &str, tab_size: usize, w: &Window, cx: &App) -> Pixels {
+    let mut style = w.text_style();
+    style.font_family = cx.theme().mono_font_family.clone();
+    let size = cx.theme().mono_font_size;
+    let system = w.text_system();
+    let cell = system.layout_width(system.resolve_font(&style.font()), size, '0');
+    let mut widest = px(0.);
+    for line in source.lines() {
+        let mut width = px(0.);
+        for (i, part) in line.split('\t').enumerate() {
+            if i > 0 {
+                let tab = cell * tab_size;
+                width = tab * ((width / tab).floor() + 1.);
+            }
+            width += if part.is_ascii() {
+                cell * part.len()
+            } else {
+                system
+                    .shape_line(
+                        part.to_owned().into(),
+                        size,
+                        &[style.to_run(part.len())],
+                        None,
+                    )
+                    .width
+            };
+        }
+        widest = widest.max(width);
+    }
+    widest.ceil()
 }
 
 fn caption(label: &'static str, cx: &App) -> Div {
@@ -230,6 +337,21 @@ fn method_color(method: &str, cx: &App) -> Hsla {
     }
 }
 
+fn method_badge(method: &str, cx: &App) -> Div {
+    badge(method.to_owned(), method_color(method, cx))
+        .line_height(px(18.))
+        .max_w(px(80.))
+        .truncate()
+}
+
+fn object_icon(symbol: IconName, cx: &App) -> Div {
+    div().size(TREE_INDENT).flex_none().child(
+        Icon::new(symbol)
+            .size(TREE_INDENT)
+            .text_color(cx.theme().muted_foreground),
+    )
+}
+
 fn picker(
     field: editor::Field,
     id: impl Into<ElementId>,
@@ -264,12 +386,20 @@ fn picker(
         })
 }
 
-fn method_field(method: &editor::Field, cx: &App) -> Div {
+fn marked<T: Styled>(control: T, id: gpui_kit::EntityId, form: Option<&Form>, cx: &App) -> T {
+    if form.is_some_and(|form| form.marked == Some(id)) {
+        control.border_1().border_color(cx.theme().ring)
+    } else {
+        control
+    }
+}
+
+fn method_field(method: &editor::Field, form: Option<&Form>, cx: &App) -> Div {
     let menu = picker(method.clone(), "choose-method", "Choose method", |_| {
         editor::METHODS.iter().map(|s| s.to_string()).collect()
     });
     div().w(px(124.)).flex_none().child(
-        Input::new(method)
+        marked(Input::new(method), method.entity_id(), form, cx)
             .id("method")
             .aria_label("Method")
             .prefix(
@@ -492,14 +622,22 @@ fn pair_fields(pair: &Pair, i: usize, section: Option<usize>, cx: &Cx) -> (Input
     (name, value)
 }
 
+fn unlinked_field(field: Div, cx: &Cx) -> Div {
+    field.capture_any_mouse_down(cx.listener(|ui, event: &gpui_kit::MouseDownEvent, _, cx| {
+        if event.button == MouseButton::Left {
+            ui.tabs[ui.active].clear_link();
+            cx.notify();
+        }
+    }))
+}
+
 fn pair_table(
     rows: &[Pair],
     filter: Option<&editor::Field>,
     section: Option<usize>,
-    scroll: Option<&gpui_kit::ScrollHandle>,
+    form: Option<&Form>,
     cx: &Cx,
 ) -> impl IntoElement {
-    let auth = section == Some(3);
     let env = filter.is_some();
     let query = filter
         .map(|field| field.read(cx).value().trim().to_lowercase())
@@ -515,7 +653,7 @@ fn pair_table(
         .flex_1()
         .gap_1()
         .id("values")
-        .when_some(scroll, |panel, scroll| panel.track_scroll(scroll))
+        .when_some(form, |panel, form| panel.track_scroll(&form.scroll))
         .overflow_y_scroll()
         .child(
             line()
@@ -536,8 +674,11 @@ fn pair_table(
                 })
                 .map(|(i, pair)| {
                     let (key_field, value_field) = pair_fields(pair, i, section, cx);
+                    let key_field = marked(key_field, pair.name.entity_id(), form, cx);
+                    let value_field = marked(value_field, pair.value.entity_id(), form, cx);
                     line()
                         .flex_none()
+                        .when(!env && pair.empty(cx), |row| unlinked_field(row, cx))
                         .child(div().flex_1().min_w_0().child(key_field.aria_label(name)))
                         .child(
                             div()
@@ -565,49 +706,39 @@ fn pair_table(
                                 .selected(pair.secret),
                             )
                         })
-                        .child(tool(
-                            ("remove", i),
-                            IconName::X,
-                            "Remove row",
-                            cx,
-                            move |ui, _, _| {
-                                let (rows, dirty) = pairs(ui);
-                                rows.remove(i);
-                                dirty.set(true);
-                                Ok(())
-                            },
-                        ))
+                        .child(
+                            div()
+                                .when(!env && pair.empty(cx) && i + 1 == rows.len(), |d| {
+                                    d.invisible()
+                                })
+                                .child(tool(
+                                    ("remove", i),
+                                    IconName::X,
+                                    "Remove row",
+                                    cx,
+                                    move |ui, _, _| {
+                                        let (rows, dirty) = pairs(ui);
+                                        rows.remove(i);
+                                        dirty.set(true);
+                                        Ok(())
+                                    },
+                                )),
+                        )
                 }),
         )
-        .when(!auth || rows.is_empty(), |panel| {
+        .when(env, |panel| {
             panel.child(
                 line().child(
-                    button(
-                        "add-row",
-                        match section {
-                            Some(0) => "Add parameter",
-                            Some(3) => "Basic auth",
-                            Some(7) => "Add capture",
-                            Some(10) => "Add option",
-                            _ => "Add row",
-                        },
-                        cx,
-                        move |ui, w, cx| {
-                            if let Document::Environment { filter, .. } =
-                                &ui.tabs[ui.active].document
-                            {
-                                filter.update(cx, |field, cx| field.set_value("", w, cx));
-                            }
-                            let (rows, dirty) = pairs(ui);
-                            let pair = match section {
-                                Some(section) => Pair::for_section(section, "", "", dirty, w, cx),
-                                None => Pair::new("", "", false, dirty, w, cx),
-                            };
-                            pair.name.update(cx, |field, cx| field.focus(w, cx));
-                            rows.push(pair);
-                            Ok(())
-                        },
-                    )
+                    button("add-row", "Add row", cx, move |ui, w, cx| {
+                        if let Document::Environment { filter, .. } = &ui.tabs[ui.active].document {
+                            filter.update(cx, |field, cx| field.set_value("", w, cx));
+                        }
+                        let (rows, dirty) = pairs(ui);
+                        let pair = Pair::new("", "", false, dirty, w, cx);
+                        pair.name.update(cx, |field, cx| field.focus(w, cx));
+                        rows.push(pair);
+                        Ok(())
+                    })
                     .icon(IconName::Plus)
                     .ghost(),
                 ),
@@ -640,20 +771,26 @@ fn assertion_table(
         .children(form.asserts.iter().enumerate().map(|(i, row)| {
             line()
                 .flex_none()
+                .when(row.empty(cx), |line| unlinked_field(line, cx))
                 .items_start()
                 .flex_wrap()
                 .child(
                     div().flex_1().flex_grow(44.).min_w(px(150.)).child(
-                        Input::new(&row.query)
-                            .small()
-                            .id(("assert-query", i))
-                            .aria_label("Query")
-                            .suffix(picker(
-                                row.query.clone(),
-                                ("choose-query", i),
-                                "Choose query",
-                                query_choices,
-                            )),
+                        marked(
+                            Input::new(&row.query),
+                            row.query.entity_id(),
+                            Some(form),
+                            cx,
+                        )
+                        .small()
+                        .id(("assert-query", i))
+                        .aria_label("Query")
+                        .suffix(picker(
+                            row.query.clone(),
+                            ("choose-query", i),
+                            "Choose query",
+                            query_choices,
+                        )),
                     ),
                 )
                 .child(
@@ -664,22 +801,27 @@ fn assertion_table(
                         .items_start()
                         .child(
                             div().min_w_0().flex_1().child(
-                                Input::new(&row.predicate)
-                                    .small()
-                                    .id(("assert-predicate", i))
-                                    .aria_label("Operator")
-                                    .suffix(picker(
-                                        row.predicate.clone(),
-                                        ("choose-predicate", i),
-                                        "Choose operator",
-                                        |_| {
-                                            let ops = hurlfile::PREDICATES;
-                                            ops.iter()
-                                                .map(|p| p.to_string())
-                                                .chain(ops.iter().map(|p| format!("not {p}")))
-                                                .collect()
-                                        },
-                                    )),
+                                marked(
+                                    Input::new(&row.predicate),
+                                    row.predicate.entity_id(),
+                                    Some(form),
+                                    cx,
+                                )
+                                .small()
+                                .id(("assert-predicate", i))
+                                .aria_label("Operator")
+                                .suffix(picker(
+                                    row.predicate.clone(),
+                                    ("choose-predicate", i),
+                                    "Choose operator",
+                                    |_| {
+                                        let ops = hurlfile::PREDICATES;
+                                        ops.iter()
+                                            .map(|p| p.to_string())
+                                            .chain(ops.iter().map(|p| format!("not {p}")))
+                                            .collect()
+                                    },
+                                )),
                             ),
                         )
                         .child(
@@ -689,59 +831,56 @@ fn assertion_table(
                                 .id(("assert-value", i))
                                 .test_support()
                                 .child(
-                                    Textarea::new(&row.value)
-                                        .small()
-                                        .aria_label("Assertion value"),
+                                    marked(
+                                        Textarea::new(&row.value),
+                                        row.value.entity_id(),
+                                        Some(form),
+                                        cx,
+                                    )
+                                    .small()
+                                    .aria_label("Assertion value"),
                                 ),
                         )
-                        .child(tool(
-                            ("remove-assert", i),
-                            IconName::X,
-                            "Remove assertion",
-                            cx,
-                            move |ui, _, _| {
-                                let tab = &mut ui.tabs[ui.active];
-                                tab.edit_form().asserts.remove(i);
-                                tab.form_dirty().set(true);
-                                Ok(())
-                            },
-                        )),
+                        .child(
+                            div()
+                                .when(i + 1 == form.asserts.len() && row.empty(cx), |d| {
+                                    d.invisible()
+                                })
+                                .child(tool(
+                                    ("remove-assert", i),
+                                    IconName::X,
+                                    "Remove assertion",
+                                    cx,
+                                    move |ui, _, _| {
+                                        let tab = &mut ui.tabs[ui.active];
+                                        tab.edit_form().asserts.remove(i);
+                                        tab.form_dirty().set(true);
+                                        Ok(())
+                                    },
+                                )),
+                        ),
                 )
         }))
+}
+
+fn request_fields(tools: Div, form: &Form, cx: &App) -> Div {
+    tools
+        .child(method_field(&form.method, Some(form), cx))
         .child(
-            line().child(
-                button("add-assert", "Add assertion", cx, |ui, w, cx| {
-                    let tab = &mut ui.tabs[ui.active];
-                    let row = editor::Assertion::new(
-                        &hurlfile::Assert::default(),
-                        tab.form_dirty(),
-                        w,
-                        cx,
-                    );
-                    row.query.update(cx, |state, cx| state.focus(w, cx));
-                    tab.edit_form().asserts.push(row);
-                    Ok(())
-                })
-                .icon(IconName::Plus)
-                .ghost(),
+            div().flex_1().min_w_0().child(
+                marked(Input::new(&form.url), form.url.entity_id(), Some(form), cx)
+                    .id("url")
+                    .aria_label("URL"),
             ),
         )
 }
 
-fn request_fields(tools: Div, form: &Form, cx: &App) -> Div {
-    tools.child(method_field(&form.method, cx)).child(
-        div()
-            .flex_1()
-            .min_w_0()
-            .child(Input::new(&form.url).id("url").aria_label("URL")),
-    )
-}
-
-fn form_view(form: &Form, scroll: Option<&gpui_kit::ScrollHandle>, cx: &Cx) -> Div {
+fn form_view(form: &Form, assisted: bool, cx: &Cx) -> Div {
+    let scroll = Some(&form.scroll);
     let mut panel = column()
         .size_full()
         .p_3()
-        .child(if scroll.is_some() {
+        .child(if assisted {
             let index = form.entry.index;
             let section = form.section;
             request_fields(line().flex_none(), form, cx).child(tool(
@@ -764,35 +903,58 @@ fn form_view(form: &Form, scroll: Option<&gpui_kit::ScrollHandle>, cx: &Cx) -> D
                 .border_color(cx.theme().border)
                 .children(SECTIONS.iter().enumerate().map(|(i, label)| {
                     let count = if i == 8 {
-                        form.asserts.len()
+                        form.asserts.iter().filter(|row| !row.empty(cx)).count()
                     } else {
-                        form.pairs[i].len()
+                        form.pairs[i].iter().filter(|row| !row.empty(cx)).count()
                     };
-                    let title = if count == 0 {
-                        (*label).to_owned()
-                    } else {
-                        format!("{label} {count}")
-                    };
-                    button(("section", i), title, cx, move |ui, _, _| {
-                        ui.tabs[ui.active].edit_form().section = i;
-                        Ok(())
-                    })
-                    .ghost()
-                    .compact()
-                    .aria_selected(form.section == i)
-                    .selected(form.section == i)
+                    tab_button(
+                        button(("section", i), *label, cx, move |ui, _, _| {
+                            let tab = &mut ui.tabs[ui.active];
+                            if tab.edit_form().section != i {
+                                tab.clear_link();
+                            }
+                            let form = tab.edit_form();
+                            form.section = i;
+                            form.scroll.set_offset(Default::default());
+                            Ok(())
+                        })
+                        .ghost()
+                        .when(count > 0, |b| {
+                            b.accessibility_label(format!("{label} {count}")).child(
+                                div()
+                                    .id(("section-count", i))
+                                    .test_support()
+                                    .aria_label(count.to_string())
+                                    .flex_none()
+                                    .min_w(px(16.))
+                                    .h(px(16.))
+                                    .px(px(4.))
+                                    .rounded_full()
+                                    .bg(cx.theme().ring.opacity(0.22))
+                                    .text_color(cx.theme().foreground)
+                                    .text_center()
+                                    .text_size(px(11.))
+                                    .line_height(px(16.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(count.to_string()),
+                            )
+                        }),
+                        form.section == i,
+                        cx,
+                    )
                 })),
         );
     match form.section {
         3 => {
             panel = panel
-                .child(pair_table(&form.pairs[3], None, Some(3), scroll, cx))
+                .child(pair_table(&form.pairs[3], None, Some(3), Some(form), cx))
                 .child(button(
                     "bearer",
                     "Bearer token in Headers",
                     cx,
                     |ui, w, cx| {
                         let tab = &mut ui.tabs[ui.active];
+                        tab.clear_link();
                         let dirty = tab.form_dirty().clone();
                         let form = tab.edit_form();
                         let headers = &mut form.pairs[1];
@@ -802,14 +964,12 @@ fn form_view(form: &Form, scroll: Option<&gpui_kit::ScrollHandle>, cx: &Cx) -> D
                                 .value()
                                 .eq_ignore_ascii_case("authorization")
                         }) {
-                            headers.push(Pair::new(
-                                "Authorization",
-                                "Bearer ",
-                                false,
-                                &dirty,
-                                w,
-                                cx,
-                            ));
+                            let index = headers.len()
+                                - usize::from(headers.last().is_some_and(|p| p.empty(cx)));
+                            headers.insert(
+                                index,
+                                Pair::new("Authorization", "Bearer ", false, &dirty, w, cx),
+                            );
                             dirty.set(true);
                         }
                         form.section = 1;
@@ -826,20 +986,23 @@ fn form_view(form: &Form, scroll: Option<&gpui_kit::ScrollHandle>, cx: &Cx) -> D
                             ["none", "json", "xml", "text", "graphql", "file", "hurl"]
                                 .into_iter()
                                 .map(|mode| {
-                                    button(mode, mode, cx, move |ui, w, cx| {
-                                        let tab = &mut ui.tabs[ui.active];
-                                        tab.form_dirty().set(true);
-                                        let form = tab.edit_form();
-                                        form.entry.body.mode = mode.into();
-                                        form.body.update(cx, |state, cx| {
-                                            if mode == "none" {
-                                                state.set_value("", w, cx);
-                                            }
-                                            state.set_highlighter(mode, cx);
-                                        });
-                                        Ok(())
-                                    })
-                                    .selected(form.entry.body.mode == mode)
+                                    tab_button(
+                                        button(mode, mode, cx, move |ui, w, cx| {
+                                            let tab = &mut ui.tabs[ui.active];
+                                            tab.form_dirty().set(true);
+                                            let form = tab.edit_form();
+                                            form.entry.body.mode = mode.into();
+                                            form.body.update(cx, |state, cx| {
+                                                if mode == "none" {
+                                                    state.set_value("", w, cx);
+                                                }
+                                                state.set_highlighter(mode, cx);
+                                            });
+                                            Ok(())
+                                        }),
+                                        form.entry.body.mode == mode,
+                                        cx,
+                                    )
                                 }),
                         )
                         .child(button("choose-body", "Browse", cx, Workspace::pick_body))
@@ -856,52 +1019,87 @@ fn form_view(form: &Form, scroll: Option<&gpui_kit::ScrollHandle>, cx: &Cx) -> D
                 )
                 .child(
                     column().flex_1().child(
-                        Editor::new(&form.body)
-                            .aria_label("Request body")
-                            .h(relative(1.)),
+                        marked(
+                            Editor::new(&form.body),
+                            form.body.entity_id(),
+                            Some(form),
+                            cx,
+                        )
+                        .aria_label("Request body")
+                        .h(relative(1.)),
                     ),
                 );
         }
         8 => {
-            panel =
-                panel
-                    .child(
-                        line()
-                            .child("Expected")
-                            .child(Input::new(&form.version).aria_label("HTTP version").suffix(
-                                picker(
-                                    form.version.clone(),
-                                    "choose-version",
-                                    "Choose HTTP version",
-                                    |_| {
-                                        ["HTTP", "HTTP/1.0", "HTTP/1.1", "HTTP/2", "HTTP/3"]
-                                            .map(str::to_owned)
-                                            .to_vec()
-                                    },
-                                ),
-                            ))
-                            .child(Input::new(&form.status).aria_label("Expected status")),
-                    )
-                    .child(assertion_table(form, scroll, cx))
-                    .child("Expected body")
-                    .child(
-                        column().flex_1().child(
-                            Editor::new(&form.expected)
-                                .aria_label("Expected body")
-                                .h(relative(1.)),
+            panel = panel
+                .child(
+                    line()
+                        .child("Expected")
+                        .child(
+                            marked(
+                                Input::new(&form.version),
+                                form.version.entity_id(),
+                                Some(form),
+                                cx,
+                            )
+                            .aria_label("HTTP version")
+                            .suffix(picker(
+                                form.version.clone(),
+                                "choose-version",
+                                "Choose HTTP version",
+                                |_| {
+                                    ["HTTP", "HTTP/1.0", "HTTP/1.1", "HTTP/2", "HTTP/3"]
+                                        .map(str::to_owned)
+                                        .to_vec()
+                                },
+                            )),
+                        )
+                        .child(
+                            marked(
+                                Input::new(&form.status),
+                                form.status.entity_id(),
+                                Some(form),
+                                cx,
+                            )
+                            .id("expected-status")
+                            .aria_label("Expected status"),
                         ),
-                    );
+                )
+                .child(assertion_table(form, scroll, cx))
+                .child("Expected body")
+                .child(
+                    column()
+                        .flex_1()
+                        .when(form.expected.read(cx).text().len() == 0, |field| {
+                            unlinked_field(field, cx)
+                        })
+                        .child(
+                            marked(
+                                Editor::new(&form.expected),
+                                form.expected.entity_id(),
+                                Some(form),
+                                cx,
+                            )
+                            .aria_label("Expected body")
+                            .h(relative(1.)),
+                        ),
+                );
         }
         11 => {
             panel = panel.child(
                 column().flex_1().child(
-                    Editor::new(&form.docs)
-                        .aria_label("Documentation")
-                        .h(relative(1.)),
+                    marked(
+                        Editor::new(&form.docs),
+                        form.docs.entity_id(),
+                        Some(form),
+                        cx,
+                    )
+                    .aria_label("Documentation")
+                    .h(relative(1.)),
                 ),
             );
         }
-        i => panel = panel.child(pair_table(&form.pairs[i], None, Some(i), scroll, cx)),
+        i => panel = panel.child(pair_table(&form.pairs[i], None, Some(i), Some(form), cx)),
     }
     panel
 }
@@ -924,7 +1122,6 @@ fn waterfall(results: &Results, cx: &Cx) -> Div {
         tone(0xffc36e, 0x924600, cx),
         cx.theme().ring,
     ];
-    let scale = |us: u64| relative(us as f32 / timeline.elapsed.max(1) as f32);
     let mut chart = column().flex_1().text_xs().gap_1();
     if timeline.rows.is_empty() {
         return chart.child("No HTTP exchanges recorded");
@@ -949,6 +1146,8 @@ fn waterfall(results: &Results, cx: &Cx) -> Div {
     let track = || {
         div()
             .relative()
+            .flex()
+            .items_center()
             .flex_1()
             .min_w_0()
             .h(px(20.))
@@ -961,6 +1160,20 @@ fn waterfall(results: &Results, cx: &Cx) -> Div {
                     .bg(cx.theme().border)
             }))
     };
+    let bar = |id: &'static str, name: &'static str, duration: u64, color: Hsla| {
+        let label = format!("{name}: {}", timing(duration));
+        div()
+            .id(id)
+            .test_support()
+            .aria_label(label.clone())
+            .size_full()
+            .flex()
+            .items_center()
+            .child(div().w_full().h(px(12.)).rounded_sm().bg(color))
+            .tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx))
+    };
+    let scale = |us: u64| relative(us as f32 / timeline.elapsed.max(1) as f32);
+    let min_bar = px(16.);
     chart = chart.child(
         line()
             .flex_none()
@@ -1013,24 +1226,45 @@ fn waterfall(results: &Results, cx: &Cx) -> Div {
                             })
                     })
                     .when_some(row.offset.zip(row.total), |d, (offset, total)| {
+                        let count = row.phases.iter().flatten().filter(|p| p.duration > 0).count();
+                        let exchange = |content: Div| {
+                            if total == 0 {
+                                return track();
+                            }
+                            track()
+                                .child(div().w(scale(offset)).min_w_0().flex_shrink_1())
+                                .child(content.flex_none().h_full().w(scale(total)).min_w(min_bar * count.max(1) as f32))
+                        };
+                        // Lay out the same sequence on each row. A short phase borrows
+                        // width from longer ones instead of covering the next phase.
+                        let phase_track = |selected| {
+                            let mut slots = div().flex();
+                            let mut end = 0;
+                            let width = |us| relative(us as f32 / total.max(1) as f32);
+                            for (index, phase) in row.phases.iter().enumerate() {
+                                let Some(p) = phase.filter(|p| p.duration > 0) else { continue };
+                                if p.start > end {
+                                    slots = slots.child(div().min_w_0().w(width(p.start - end)));
+                                }
+                                slots = slots.child(
+                                    div().h_full().w(width(p.duration)).min_w(min_bar)
+                                        .when(index == selected, |slot| {
+                                            slot.child(bar("phase-bar", results::PHASES[index].0, p.duration, colors[index]))
+                                        }),
+                                );
+                                end = p.start + p.duration;
+                            }
+                            exchange(slots)
+                        };
                         d.child(
                             line()
-                                .child(label().child("Total"))
-                                .child(
-                                    track().child(
-                                        div()
-                                            .absolute()
-                                            .top(px(7.))
-                                            .left(scale(offset))
-                                            .w(scale(total))
-                                            .h(px(6.))
-                                            .rounded_sm()
-                                            .bg(cx.theme().foreground.opacity(0.55)),
-                                    ),
-                                )
+                                .child(label().id("total-label").child("Total").tooltip(|w, cx| {
+                                    Tooltip::new("Time from the start of this HTTP exchange to its completion.").build(w, cx)
+                                }))
+                                .child(exchange(div().child(bar("total-bar", "Total", total, cx.theme().foreground.opacity(0.55)))))
                                 .child(duration().child(timing(total))),
                         )
-                        .children(results::PHASES.iter().enumerate().map(|(j, phase)| {
+                        .children(results::PHASES.iter().enumerate().map(|(j, &(phase, description))| {
                             let span = row.phases[j];
                             let time = span.map_or_else(|| "N/A".into(), |p| timing(p.duration));
                             line()
@@ -1039,27 +1273,14 @@ fn waterfall(results: &Results, cx: &Cx) -> Div {
                                 .aria_label(format!("{phase}: {time}"))
                                 .child(
                                     line()
+                                        .id("phase-label")
                                         .w(px(82.))
                                         .flex_none()
                                         .child(div().size(px(7.)).rounded_sm().bg(colors[j]))
-                                        .child(*phase),
+                                        .child(phase)
+                                        .tooltip(move |w, cx| Tooltip::new(description).build(w, cx)),
                                 )
-                                .child(track().when_some(
-                                    span.filter(|p| p.duration > 0),
-                                    |track, p| {
-                                        track.child(
-                                            div()
-                                                .absolute()
-                                                .top(px(4.))
-                                                .left(scale(offset.saturating_add(p.start)))
-                                                .w(scale(p.duration))
-                                                .min_w(px(1.))
-                                                .h(px(12.))
-                                                .rounded_sm()
-                                                .bg(colors[j]),
-                                        )
-                                    },
-                                ))
+                                .child(if span.is_some_and(|p| p.duration > 0) { phase_track(j) } else { track() })
                                 .child(duration().child(time))
                         }))
                     })
@@ -1071,6 +1292,7 @@ fn waterfall(results: &Results, cx: &Cx) -> Div {
                     }))
             })),
     )
+    .min_w(px(170.) + min_bar * results::PHASES.len() as f32)
 }
 
 fn outcome_color(report: &serde_json::Value, cx: &App) -> Hsla {
@@ -1083,7 +1305,9 @@ fn outcome_color(report: &serde_json::Value, cx: &App) -> Hsla {
     }
 }
 
-fn output(results: &Results, running: bool, cx: &Cx) -> Div {
+fn output(tab: &super::Tab, cx: &Cx) -> Div {
+    let results = &tab.results;
+    let running = tab.running.is_some();
     let mut panel = column().size_full().p_3();
     if results.reports.is_empty() {
         return panel
@@ -1104,6 +1328,8 @@ fn output(results: &Results, running: bool, cx: &Cx) -> Div {
             )
             .child(if running {
                 "Waiting for response"
+            } else if matches!(tab.document, Document::Runner) {
+                "Run the folder to see results"
             } else {
                 "Send a request to see the response"
             });
@@ -1125,16 +1351,17 @@ fn output(results: &Results, running: bool, cx: &Cx) -> Div {
                     ("result-response", "Response", false),
                 ]
                 .map(|(id, label, request)| {
-                    button(id, label, cx, move |ui, w, cx| {
-                        let r = &mut ui.tabs[ui.active].results;
-                        r.show_request = request;
-                        r.refresh(w, cx);
-                        Ok(())
-                    })
-                    .compact()
-                    .disabled(request && call.is_none())
-                    .aria_selected(results.show_request == request)
-                    .selected(results.show_request == request)
+                    tab_button(
+                        button(id, label, cx, move |ui, w, cx| {
+                            let r = &mut ui.tabs[ui.active].results;
+                            r.show_request = request;
+                            r.refresh(w, cx);
+                            Ok(())
+                        })
+                        .disabled(request && call.is_none()),
+                        results.show_request == request,
+                        cx,
+                    )
                 }),
             ),
     );
@@ -1147,15 +1374,28 @@ fn output(results: &Results, running: bool, cx: &Cx) -> Div {
         };
         summary = summary.child(badge(format!("HTTP {status}"), color));
     }
+    let (outcome, color) = if results.selected_entry.is_some() && report["cancelled"] != true {
+        if results.failed() {
+            ("Failed", failed)
+        } else {
+            ("Passed", passed)
+        }
+    } else {
+        (results::outcome(report), outcome_color(report, cx))
+    };
     summary = summary
-        .child(badge(results::outcome(report), outcome_color(report, cx)))
+        .child(badge(outcome, color))
         .child(div().flex_1())
         .child(
             Icon::new(IconName::Clock)
                 .small()
                 .text_color(cx.theme().muted_foreground),
         )
-        .child(format!("{} ms", report["durationMs"]));
+        .child(if results.selected_entry.is_some() {
+            format!("{} ms", results.entries()[0]["time"])
+        } else {
+            format!("{} ms", report["durationMs"])
+        });
     if let Some(bytes) = call.and_then(|c| c["response"]["body"]["size"].as_u64()) {
         summary = summary
             .child(
@@ -1214,7 +1454,7 @@ fn output(results: &Results, running: bool, cx: &Cx) -> Div {
                 .flex_none()
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
-                .when(count > 1, |row| {
+                .when(count > 1 && results.files.is_empty(), |row| {
                     row.child(button(
                         "next-call",
                         format!("Call {}/{}", results.call + 1, count),
@@ -1248,17 +1488,18 @@ fn output(results: &Results, running: bool, cx: &Cx) -> Div {
                 .pb_2()
                 .border_color(cx.theme().border)
                 .children(PANES.iter().enumerate().map(|(i, &(pane, name))| {
-                    button(("response", i), name, cx, move |ui, w, cx| {
-                        let r = &mut ui.tabs[ui.active].results;
-                        r.pane = pane;
-                        r.refresh(w, cx);
-                        Ok(())
-                    })
-                    .ghost()
-                    .compact()
-                    .disabled(call.is_none() && !matches!(pane, Pane::Tests | Pane::Console))
-                    .aria_selected(results.pane == pane)
-                    .selected(results.pane == pane)
+                    tab_button(
+                        button(("response", i), name, cx, move |ui, w, cx| {
+                            let r = &mut ui.tabs[ui.active].results;
+                            r.pane = pane;
+                            r.refresh(w, cx);
+                            Ok(())
+                        })
+                        .ghost()
+                        .disabled(call.is_none() && !matches!(pane, Pane::Tests | Pane::Console)),
+                        results.pane == pane,
+                        cx,
+                    )
                 })),
         );
     }
@@ -1272,7 +1513,13 @@ fn output(results: &Results, running: bool, cx: &Cx) -> Div {
     }
     if !results.show_request && results.pane == Pane::Timeline && !results.timeline.rows.is_empty()
     {
-        panel = panel.child(waterfall(results, cx));
+        panel = panel.child(
+            column()
+                .flex_1()
+                .id("timeline-scroll")
+                .overflow_x_scroll()
+                .child(waterfall(results, cx)),
+        );
         if !results.timing_details {
             return panel;
         }
@@ -1306,12 +1553,14 @@ fn output(results: &Results, running: bool, cx: &Cx) -> Div {
         Some(Preview::Json(state)) => {
             panel = panel.child(line().flex_none().child(caption("JSON", cx)).children(
                 [("Tree", false), ("Formatted", true)].map(|(label, formatted)| {
-                    button(label, label, cx, move |ui, _, _| {
-                        ui.tabs[ui.active].results.formatted = formatted;
-                        Ok(())
-                    })
-                    .compact()
-                    .selected(results.formatted == formatted)
+                    tab_button(
+                        button(label, label, cx, move |ui, _, _| {
+                            ui.tabs[ui.active].results.formatted = formatted;
+                            Ok(())
+                        }),
+                        results.formatted == formatted,
+                        cx,
+                    )
                 }),
             ));
             if !results.formatted {
@@ -1392,12 +1641,211 @@ fn output(results: &Results, running: bool, cx: &Cx) -> Div {
                     .menu("Copy as Hurl Query", Box::new(CopyQuery))
             });
         }
-        panel = panel.child(column().flex_1().min_h(px(80.)).child(editor));
+        panel = panel.child(
+            column()
+                .relative()
+                .flex_1()
+                .min_h(px(80.))
+                .child(editor)
+                .when(!results.test_lines.is_empty(), |d| {
+                    d.child(gutter_actions(
+                        state,
+                        results.test_lines.clone(),
+                        GutterAction::Assertion,
+                        cx,
+                    ))
+                }),
+        );
     }
     panel
 }
 
+pub(super) struct FileHelp {
+    editor: EntityId,
+    pointer: Point<Pixels>,
+    button: Point<Pixels>,
+    scroll: Point<Pixels>,
+    content: editor::Help,
+    open: bool,
+}
+
+impl FileHelp {
+    fn keep_visible(&self, position: Point<Pixels>) -> bool {
+        // Include the path from the hovered word to the button that occludes the editor.
+        self.open
+            || gpui_kit::Bounds::from_corners(
+                self.pointer.min(&self.button),
+                self.pointer.max(&self.button),
+            )
+            .dilate(px(12.))
+            .contains(&position)
+    }
+}
+
 impl Workspace {
+    fn clear_file_help(&mut self, cx: &mut Cx) {
+        self.help_delay = None;
+        if self.file_help.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn hover_file(&mut self, event: &MouseMoveEvent, w: &mut Window, cx: &mut Cx) {
+        let position = event.position;
+        if self
+            .file_help
+            .as_ref()
+            .is_some_and(|help| help.keep_visible(position))
+        {
+            return;
+        }
+        self.clear_file_help(cx);
+        if event.pressed_button.is_some() || w.has_active_dialog(cx) {
+            return;
+        }
+        let timer = cx
+            .background_executor()
+            .timer(std::time::Duration::from_millis(550));
+        self.help_delay = Some(cx.spawn_in(w, async move |this, cx| {
+            timer.await;
+            let _ = this.update_in(cx, |ui, w, cx| {
+                if w.mouse_position() != position || w.has_active_dialog(cx) {
+                    return;
+                }
+                let Some(tab) = ui.tabs.get(ui.active) else {
+                    return;
+                };
+                let Document::File(code) = &tab.document else {
+                    return;
+                };
+                let state = code.read(cx);
+                let Some(hit) = state.hit_test(position) else {
+                    return;
+                };
+                let (Some(row), InputHitArea::Text { offset, .. }) = (hit.row, hit.area) else {
+                    return;
+                };
+                let Some(caret) = state.range_to_bounds(&(offset..offset)) else {
+                    return;
+                };
+                if hit.spacer || !caret.dilate(px(8.)).contains(&position) {
+                    return;
+                }
+                let Some(content) = tab
+                    .file_index
+                    .get()
+                    .and_then(|index| index.help(state.text(), row, offset))
+                else {
+                    return;
+                };
+                let bounds = state.input_bounds();
+                let above = caret.top() - px(11.);
+                let y = if above - px(10.) >= bounds.top() {
+                    above
+                } else {
+                    caret.bottom() + px(11.)
+                };
+                ui.file_help = Some(FileHelp {
+                    editor: code.entity_id(),
+                    pointer: position,
+                    button: point(position.x.min(bounds.right() - px(11.)), y),
+                    scroll: state.scroll_offset(),
+                    content,
+                    open: false,
+                });
+                cx.notify();
+            });
+        }));
+    }
+
+    fn help_button(&self, code: &editor::Code, cx: &Cx) -> Option<impl IntoElement + use<>> {
+        let help = self.file_help.as_ref()?;
+        let state = code.read(cx);
+        let bounds = state.input_bounds();
+        if help.editor != code.entity_id()
+            || state.scroll_offset() != help.scroll
+            || !bounds.contains(&help.pointer)
+        {
+            return None;
+        }
+        let center = help.button;
+        let title = help.content.title.clone();
+        let description = help.content.description.clone();
+        let example = help.content.example.clone();
+        let popover = Popover::new("source-help")
+            .anchor(if center.y > bounds.center().y {
+                Anchor::BottomLeft
+            } else {
+                Anchor::TopLeft
+            })
+            .offset(px(25.))
+            .open(help.open)
+            .on_open_change(cx.listener(|ui, open: &bool, _, cx| {
+                if !open {
+                    ui.clear_file_help(cx);
+                } else if let Some(help) = &mut ui.file_help {
+                    help.open = true;
+                    cx.notify();
+                }
+            }))
+            .trigger(
+                Button::new("raw-help")
+                    .label("?")
+                    .accessibility_label("Hurl help")
+                    .xsmall()
+                    .custom(
+                        ButtonCustomVariant::new(cx)
+                            .color(cx.theme().foreground)
+                            .hover(cx.theme().foreground.opacity(0.3))
+                            .active(cx.theme().foreground.opacity(0.4)),
+                    )
+                    .size(px(20.))
+                    .rounded_full(),
+            )
+            .content(move |_, _, cx| {
+                column()
+                    .id("raw-help-content")
+                    .test_support()
+                    .aria_label(description.clone())
+                    .w(px(295.))
+                    .text_sm()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(title.clone()))
+                    .child(description.clone())
+                    .child(
+                        div()
+                            .rounded_md()
+                            .p_2()
+                            .bg(cx.theme().sidebar)
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .child(example.clone()),
+                    )
+            });
+        let mut button = div()
+            .size(px(20.))
+            .rounded_full()
+            .bg(cx.theme().background)
+            .occlude()
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(popover)
+            .into_any_element();
+        Some(
+            canvas(
+                move |_, w, cx| {
+                    button.prepaint_as_root(
+                        center - point(px(10.), px(10.)),
+                        gpui_kit::size(px(20.), px(20.)).into(),
+                        w,
+                        cx,
+                    );
+                    button
+                },
+                |_, mut button, w, cx| button.paint(w, cx),
+            )
+            .absolute()
+            .inset_0(),
+        )
+    }
+
     fn history_key(&mut self, redo: bool, w: &mut Window, cx: &mut Cx) {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
@@ -1466,7 +1914,7 @@ impl Workspace {
                     fields.child(
                         column()
                             .child(caption("HTTP method", cx))
-                            .child(method_field(method, cx)),
+                            .child(method_field(method, None, cx)),
                     )
                 });
             let workspace = workspace.clone();
@@ -1493,6 +1941,70 @@ impl Workspace {
                     let method = method.as_ref().map(|m| m.read(cx).value());
                     let result = workspace.update(cx, |ui, cx| {
                         ui.create_child(&parent, &name, method.as_deref(), w, cx)
+                    });
+                    if let Err(message) = result {
+                        error.update(cx, |error, _| *error = Some(message));
+                        w.refresh();
+                        return false;
+                    }
+                    true
+                })
+        });
+    }
+
+    fn import_dialog(&mut self, row: Row, w: &mut Window, cx: &mut Cx) {
+        self.prompt = None;
+        let input = cx.new(|cx| {
+            TextareaState::new(w, cx)
+                .rows(6)
+                .placeholder("Paste a cURL command")
+        });
+        let error = cx.new(|_| None::<String>);
+        let workspace = cx.entity();
+        w.open_alert_dialog(cx, move |dialog, w, cx| {
+            let workspace = workspace.clone();
+            let row = row.clone();
+            let input = input.clone();
+            let error = error.clone();
+            dialog
+                .centered()
+                .width(px(560.))
+                .title(title(Operation::Import))
+                .description(format!("Add a request to {}", basename(&row.path)))
+                .child(
+                    column()
+                        .child(
+                            div()
+                                .id("curl-command")
+                                .test_support()
+                                .child(Textarea::new(&input).aria_label("cURL command")),
+                        )
+                        .when_some(error.read(cx).clone(), |d, message| {
+                            d.child(
+                                div()
+                                    .id("import-error")
+                                    .test_support()
+                                    .text_sm()
+                                    .max_h(w.viewport_size().height * 0.2)
+                                    .overflow_y_scroll()
+                                    .text_color(cx.theme().danger)
+                                    .child(message),
+                            )
+                        }),
+                )
+                .show_cancel(true)
+                .ok_text("Import")
+                .on_ok(move |_, w, cx| {
+                    let command = input.read(cx).value();
+                    let result = workspace.update(cx, |ui, cx| {
+                        ui.apply_operation(
+                            row.clone(),
+                            Operation::Import,
+                            command.trim(),
+                            None,
+                            w,
+                            cx,
+                        )
                     });
                     if let Err(message) = result {
                         error.update(cx, |error, _| *error = Some(message));
@@ -1730,9 +2242,7 @@ impl Workspace {
             });
         }));
         let icon = if let Some(method) = &row.method {
-            badge(method.clone(), method_color(method, cx))
-                .max_w(px(80.))
-                .truncate()
+            method_badge(method, cx)
                 .id(("method-badge", i))
                 .test_support()
         } else {
@@ -1743,15 +2253,7 @@ impl Workspace {
             } else {
                 IconName::Folder
             };
-            div()
-                .id(("tree-icon", i))
-                .test_support()
-                .size(TREE_INDENT)
-                .child(
-                    Icon::new(symbol)
-                        .size(TREE_INDENT)
-                        .text_color(cx.theme().muted_foreground),
-                )
+            object_icon(symbol, cx).id(("tree-icon", i)).test_support()
         };
         let actions = line().flex_none().gap_0();
         let operation = |op| Self::operation(row, op, Some(i), cx);
@@ -1834,9 +2336,12 @@ impl Workspace {
                         div()
                             .absolute()
                             .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .invisible()
                             .group_hover("tree-row", |d| d.visible())
-                            .child(run),
+                            .child(div().size(TREE_INDENT).child(run)),
                     ),
             )
             .child(
@@ -1925,6 +2430,10 @@ impl Workspace {
             if op == Operation::Delete {
                 return ui.delete_dialog(row.clone(), w, cx);
             }
+            if op == Operation::Import {
+                ui.import_dialog(row.clone(), w, cx);
+                return Ok(());
+            }
             let value = match op {
                 Operation::Rename => basename(&row.path),
                 Operation::RenameEnv => ui
@@ -1935,16 +2444,7 @@ impl Workspace {
                     .unwrap_or_default(),
                 _ => "",
             };
-            let input = editor::field(
-                value,
-                if op == Operation::Import {
-                    "Paste cURL"
-                } else {
-                    "Name"
-                },
-                w,
-                cx,
-            );
+            let input = editor::field(value, "Name", w, cx);
             let snapshot = if matches!(
                 op,
                 Operation::RenameEnv | Operation::DeleteEnv | Operation::CloneEnv
@@ -1975,7 +2475,8 @@ impl Workspace {
     }
 
     fn sidebar(&self, width: Pixels, cx: &mut Cx) -> Div {
-        let filtering = !self.search.read(cx).value().trim().is_empty();
+        let filtering = matches!(self.file_filter, FileFilter::Matching(_));
+        let workspace = cx.entity();
         // Keep space for the name and seven actions even in deeply nested folders.
         let max_indent = width - px(244.);
         let indent_step = TREE_INDENT.min(max_indent / 2.);
@@ -1990,6 +2491,45 @@ impl Workspace {
                     .pl_1()
                     .child(caption("FOLDERS", cx))
                     .child(div().flex_1())
+                    .child(
+                        Button::new("tree-view")
+                            .small()
+                            .ghost()
+                            .icon(IconName::Eye)
+                            .tooltip("View")
+                            .accessibility_label("View")
+                            .dropdown_menu(move |menu, _, cx| {
+                                let settings = &workspace.read(cx).settings;
+                                let files = !settings.hide_files;
+                                let requests = files && settings.show_requests;
+                                let file_view = workspace.clone();
+                                let request_view = workspace.clone();
+                                menu.item(PopupMenuItem::new("Show files").checked(files).on_click(
+                                    move |_, w, cx| {
+                                        file_view.update(cx, |ui, cx| {
+                                            ui.settings.hide_files = !ui.settings.hide_files;
+                                            ui.search.update(cx, |s, cx| {
+                                                s.set_placeholder(ui.settings.filter_hint(), w, cx);
+                                            });
+                                            ui.persist();
+                                            ui.refresh_rows(cx);
+                                        });
+                                    },
+                                ))
+                                .item(
+                                    PopupMenuItem::new("Show requests")
+                                        .checked(requests)
+                                        .disabled(!files)
+                                        .on_click(move |_, _, cx| {
+                                            request_view.update(cx, |ui, cx| {
+                                                ui.settings.show_requests = !requests;
+                                                ui.persist();
+                                                ui.refresh_rows(cx);
+                                            });
+                                        }),
+                                )
+                            }),
+                    )
                     .child(tool(
                         "refresh",
                         IconName::RefreshCw,
@@ -2012,11 +2552,55 @@ impl Workspace {
                             .text_color(cx.theme().muted_foreground),
                     )
                     .cleanable(true)
-                    .aria_label("Filter files and requests"),
+                    .suffix(tab_button(
+                        button("filter-regex", ".*", cx, |ui, w, cx| {
+                            ui.regex_mode = !ui.regex_mode;
+                            ui.filter_changed(cx);
+                            ui.search.update(cx, |s, cx| s.focus(w, cx));
+                            Ok(())
+                        })
+                        .ghost()
+                        .tooltip("Use regular expression")
+                        .accessibility_label("Use regular expression"),
+                        self.regex_mode,
+                        cx,
+                    ))
+                    .aria_label(self.settings.filter_hint()),
+            )
+            .when_some(
+                if let FileFilter::Invalid(error) = &self.file_filter {
+                    Some(error.clone())
+                } else {
+                    None
+                },
+                |panel, error| {
+                    panel.child(
+                        div()
+                            .id("filter-error")
+                            .test_support()
+                            .px_2()
+                            .text_xs()
+                            .text_color(cx.theme().danger)
+                            .child("Invalid regular expression")
+                            .tooltip(move |w, cx| Tooltip::new(error.clone()).build(w, cx)),
+                    )
+                },
             )
             .when(
-                filtering && self.rows.iter().all(|row| row.depth == 0),
-                |panel| panel.child(caption("No matching files or requests", cx).px_2()),
+                filtering && !self.rows.is_empty() && self.rows.iter().all(|row| row.depth == 0),
+                |panel| {
+                    panel.child(
+                        caption(
+                            if self.settings.hide_files {
+                                "No matching folders"
+                            } else {
+                                "No matching files or requests"
+                            },
+                            cx,
+                        )
+                        .px_2(),
+                    )
+                },
             )
             .child(
                 uniform_list(
@@ -2029,14 +2613,14 @@ impl Workspace {
                                 let active = ui.selected.as_ref().is_some_and(|s| {
                                     s.root == row.root
                                         && s.path == row.path
-                                        && s.target == row.target
+                                        && (s.target == row.target
+                                            || (!ui.settings.show_requests
+                                                && row.target == Target::File
+                                                && matches!(s.target, Target::Entry(_))))
                                 });
-                                let open = filtering
-                                    || *ui
-                                        .settings
-                                        .expanded
-                                        .get(&row.path)
-                                        .unwrap_or(&(row.depth == 0));
+                                let open = filtering || row.expanded(&ui.settings);
+                                let expandable = row.target == Target::Folder
+                                    || (row.target == Target::File && ui.settings.show_requests);
                                 let label = if let Some(method) = &row.method {
                                     format!("{method} {}", row.text)
                                 } else {
@@ -2062,13 +2646,29 @@ impl Workspace {
                                     .flex()
                                     .gap_0()
                                     .items_center()
+                                    .when(i > 0 && row.depth == 0, |d| {
+                                        d.relative().child(
+                                            div()
+                                                .id(("root-separator", i))
+                                                .test_support()
+                                                .absolute()
+                                                .top_0()
+                                                .left_3()
+                                                .right_3()
+                                                .h(px(1.))
+                                                .bg(cx.theme().muted_foreground.opacity(0.35)),
+                                        )
+                                    })
                                     .when(row.depth == 0, |d| d.font_weight(FontWeight::SEMIBOLD))
                                     .when(active, |d| d.bg(cx.theme().ring.opacity(0.14)))
                                     .when(!active, |d| {
                                         d.hover(|d| d.bg(cx.theme().foreground.opacity(0.06)))
                                     })
                                     .group("tree-row")
-                                    .when(row.method.is_none(), |d| {
+                                    .when(row.target == Target::File && !expandable, |d| {
+                                        d.child(div().w(TREE_INDENT).flex_none())
+                                    })
+                                    .when(expandable, |d| {
                                         let chevron = if open {
                                             IconName::ChevronDown
                                         } else {
@@ -2126,8 +2726,23 @@ impl Workspace {
                     }),
                 )
                 .track_scroll(&self.tree_scroll)
-                .flex_1()
-                .min_h_0(),
+                .size_full()
+                .map(|list| {
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_1()
+                        .min_h_0()
+                        .mr(-px(6.))
+                        .pr(px(10.))
+                        .child(list)
+                        .child(
+                            Scrollbar::vertical(&self.tree_scroll)
+                                .id("tree-scrollbar")
+                                .mode(ScrollbarMode::Always)
+                                .viewport_from_layout(),
+                        )
+                }),
             )
     }
 
@@ -2190,6 +2805,60 @@ impl Workspace {
         panel.child(Self::operation(row, Operation::NewEnv, None, cx))
     }
 
+    fn folder_method(
+        &self,
+        row: usize,
+        file: usize,
+        request: &results::FolderRequest,
+        cx: &Cx,
+    ) -> impl IntoElement {
+        let results = &self.tabs[self.active].results;
+        let selected = results.selected == file
+            && request.exchange.is_some_and(|(entry, call)| {
+                results.selected_entry == Some(entry) && results.call == call
+            });
+        let label = request.label.clone();
+        line()
+            .id(("folder-method", row))
+            .test_support()
+            .aria_label(format!("{} {label}", request.method))
+            .aria_selected(selected)
+            .h(FOLDER_ROW_HEIGHT)
+            .w_full()
+            .pl_5()
+            .pr_1()
+            .gap_2()
+            .rounded_md()
+            .when(selected, |d| d.bg(cx.theme().ring.opacity(0.14)))
+            .child(badge(
+                request.method.clone(),
+                method_color(&request.method, cx),
+            ))
+            .child(div().flex_1().truncate().text_xs().child(label.clone()))
+            .tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx))
+            .when_some(request.exchange, |d, exchange| {
+                let entry = &results.reports[&file]["entries"][exchange.0];
+                let status = entry["calls"][exchange.1]["response"]["status"].as_u64();
+                let color = if entry["failed"] == true {
+                    cx.theme().danger
+                } else {
+                    cx.theme().success
+                };
+                d.child(badge(
+                    status.map_or_else(|| "No response".to_owned(), |s| s.to_string()),
+                    color,
+                ))
+                .cursor_pointer()
+                .hover(|d| d.bg(cx.theme().foreground.opacity(0.08)))
+                .on_click(cx.listener(move |ui, _, w, cx| {
+                    ui.tabs[ui.active]
+                        .results
+                        .select_exchange(file, Some(exchange), w, cx);
+                    cx.notify();
+                }))
+            })
+    }
+
     fn folder_results(&self, cx: &mut Cx) -> Div {
         let results = &self.tabs[self.active].results;
         let total = results.files.len();
@@ -2241,12 +2910,19 @@ impl Workspace {
             .child(
                 uniform_list(
                     "folder-files",
-                    total,
+                    results.folder_rows.len(),
                     cx.processor(|ui, range: std::ops::Range<usize>, _, cx| {
                         let tab = &ui.tabs[ui.active];
                         let results = &tab.results;
                         range
-                            .map(|i| {
+                            .map(|row_index| {
+                                let row = &results.folder_rows[row_index];
+                                let i = row.file;
+                                if let Some(request) = &row.request {
+                                    return ui
+                                        .folder_method(row_index, i, request, cx)
+                                        .into_any_element();
+                                }
                                 let path = &results.files[i];
                                 let report = results.reports.get(&i);
                                 let muted = cx.theme().muted_foreground;
@@ -2261,12 +2937,16 @@ impl Workspace {
                                     )
                                 } else if tab.running.as_ref().is_some_and(|run| !run.stopping) {
                                     ("Queued", muted)
+                                } else if tab.running.is_none() && results.reports.is_empty() {
+                                    ("Ready", muted)
                                 } else {
                                     ("Skipped", muted)
                                 };
-                                let selected = report.is_some() && results.selected == i;
+                                let selected = report.is_some()
+                                    && results.selected == i
+                                    && results.selected_entry.is_none();
                                 line()
-                                    .h(px(36.))
+                                    .h(FOLDER_ROW_HEIGHT)
                                     .w_full()
                                     .px_1()
                                     .gap_2()
@@ -2297,10 +2977,12 @@ impl Workspace {
                                             }),
                                         )
                                     })
+                                    .into_any_element()
                             })
                             .collect::<Vec<_>>()
                     }),
                 )
+                .track_scroll(&results.folder_scroll)
                 .flex_1()
                 .min_h_0(),
             )
@@ -2381,7 +3063,7 @@ impl Workspace {
             )
     }
 
-    fn content(&self, cx: &mut Cx) -> Div {
+    fn content(&self, available: Pixels, w: &mut Window, cx: &mut Cx) -> Div {
         let Some(tab) = self.tabs.get(self.active) else {
             return column()
                 .flex_1()
@@ -2448,51 +3130,6 @@ impl Workspace {
                     .truncate()
                     .child(basename(&tab.title).to_owned()),
             );
-        }
-        if let Document::File(editor) = &tab.document {
-            let input = editor.clone();
-            tools = tools.child(
-                button("assist", "Assist", cx, |ui, _, _| {
-                    let tab = &mut ui.tabs[ui.active];
-                    if let Some(error) = tab.assist.as_ref().and_then(|a| a.error.as_ref()) {
-                        return Err(error.clone());
-                    }
-                    tab.assist_enabled = !tab.assist_enabled;
-                    tab.assist = None;
-                    Ok(())
-                })
-                .selected(tab.assist_enabled)
-                .tooltip("Open the request form on line click"),
-            );
-            tools = tools.child(tool(
-                "complete",
-                IconName::Braces,
-                "Suggestions (Ctrl+Space)",
-                cx,
-                move |_, w, cx| {
-                    input.update(cx, |state, cx| {
-                        state.focus(w, cx);
-                        state.show_completions(w, cx);
-                    });
-                    Ok(())
-                },
-            ));
-            for (id, icon, label, fold) in [
-                ("fold", IconName::FoldVertical, "Fold sections", true),
-                ("unfold", IconName::UnfoldVertical, "Unfold sections", false),
-            ] {
-                let input = editor.clone();
-                tools = tools.child(tool(id, icon, label, cx, move |_, _, cx| {
-                    input.update(cx, |state, cx| {
-                        if fold {
-                            state.fold_all(cx);
-                        } else {
-                            state.unfold_all(cx);
-                        }
-                    });
-                    Ok(())
-                }));
-            }
         }
         if tab.edit_key().is_some() {
             for (id, icon, label, redo) in [
@@ -2618,26 +3255,44 @@ impl Workspace {
                     ),
             );
         }
-        let vertical = self.settings.prefs.layout == "vertical" && tab.assist.is_none();
+        let stacked = self.settings.prefs.layout == "vertical";
+        // Files keep their own left pane; only the request/response pair rotates.
+        let vertical = stacked && !matches!(tab.document, Document::File(_));
+        let response_below = vertical || (stacked && tab.assist.is_some());
         let mut body = column().flex_1().p_3();
         match &tab.document {
             Document::Search => return self.source_view(cx),
             Document::File(state) => {
                 let invalid = tab.assist.as_ref().is_some_and(|a| a.error.is_some());
-                let lines = tab.request_lines.get_or_init(|| {
-                    hurlfile::parse_located(&state.read(cx).value())
-                        .1
-                        .into_iter()
-                        .filter(|span| span.part == hurlfile::Part::Request)
-                        .map(|span| span.lines.start)
-                        .collect()
-                });
+                let index = tab
+                    .file_index
+                    .get_or_init(|| editor::FileIndex::new(&state.read(cx).value()));
                 body = body.child(
                     div()
                         .size_full()
                         .relative()
                         .id("raw-editor")
                         .test_support()
+                        .on_mouse_move(cx.listener(Workspace::hover_file))
+                        .capture_any_mouse_down(cx.listener(
+                            |ui, event: &gpui_kit::MouseDownEvent, _, cx| {
+                                if !ui.file_help.as_ref().is_some_and(|help| {
+                                    help.open || (event.position - help.button).magnitude() <= 15.
+                                }) {
+                                    ui.clear_file_help(cx);
+                                }
+                            },
+                        ))
+                        .on_hover(cx.listener(|ui, inside: &bool, w, cx| {
+                            if !inside
+                                && !ui
+                                    .file_help
+                                    .as_ref()
+                                    .is_some_and(|h| h.keep_visible(w.mouse_position()))
+                            {
+                                ui.clear_file_help(cx);
+                            }
+                        }))
                         .on_mouse_up(
                             gpui_kit::MouseButton::Left,
                             cx.listener(Workspace::assist_click),
@@ -2648,10 +3303,16 @@ impl Workspace {
                                 .aria_label("Hurl file")
                                 .h(relative(1.)),
                         )
-                        .child(gutter_runs(state, lines.clone(), cx)),
+                        .child(gutter_actions(
+                            state,
+                            index.methods.clone(),
+                            GutterAction::Run,
+                            cx,
+                        ))
+                        .children(self.help_button(state, cx)),
                 );
             }
-            Document::Entry(form) => body = form_view(form, None, cx),
+            Document::Entry(form) => body = form_view(form, false, cx),
             Document::Runner => body = self.folder_results(cx),
             Document::Environment { rows, filter, .. } => {
                 body = body
@@ -2758,54 +3419,123 @@ impl Workspace {
             }
         }
         if runnable {
-            let split = if vertical {
-                v_resizable("stacked")
-            } else {
-                h_resizable("side-by-side")
-            };
-            let min = if vertical { px(110.) } else { px(210.) };
             let min_height = match &tab.document {
                 Document::Entry(form) if form.section == 8 => px(500.),
+                Document::Runner => px(110.),
                 _ => px(260.),
             };
+            let (split, left) = if vertical {
+                (
+                    fit::split("stacked", true, Fit::Content { min_height }, w, cx),
+                    resizable_panel().size_range(px(110.)..Pixels::MAX),
+                )
+            } else if let Document::File(code) = &tab.document {
+                let editor = code.read(cx);
+                let text_width = *tab.line_width.get_or_init(|| {
+                    longest_line(&editor.value(), editor.indent_tab_size().tab_size, w, cx)
+                });
+                // Both layers of padding, the editor's wrap margin and room for the caret.
+                let gutter = editor.text_origin_offset().unwrap_or(px(46.));
+                let min = px(150.);
+                let width = (text_width + gutter + px(58.)).max(min);
+                let reserve = px(420.).min(available * 0.6);
+                let preferred = width.min((available - reserve).max(min));
+                let fit_width = if tab.assist.is_some() && !stacked {
+                    preferred
+                } else {
+                    width.min((available - px(210.)).max(min))
+                };
+                (
+                    fit::split(
+                        "file-split",
+                        false,
+                        Fit::File {
+                            preferred,
+                            width: fit_width,
+                        },
+                        w,
+                        cx,
+                    ),
+                    resizable_panel()
+                        .size(preferred)
+                        .fixed()
+                        .size_range(min..(available - px(210.)).max(min)),
+                )
+            } else {
+                (
+                    fit::split("side-by-side", false, Fit::Content { min_height }, w, cx),
+                    resizable_panel().size_range(px(210.)..Pixels::MAX),
+                )
+            };
+            let min = if vertical { px(110.) } else { px(210.) };
             let request = column()
                 .size_full()
                 .id("request-panel")
+                .when_some(tab.form().filter(|_| tab.assist.is_none()), |d, form| {
+                    d.track_scroll(&form.panel)
+                })
                 .overflow_y_scroll()
                 .child(body.min_h(min_height));
             let response = column()
                 .size_full()
                 .id("response-panel")
                 .test_support()
+                .track_scroll(&tab.results.panel)
                 .overflow_y_scroll()
-                .when(vertical, |panel| panel.border_t_1())
-                .when(!vertical, |panel| panel.border_l_1())
+                .when(response_below, |panel| panel.border_t_1())
+                .when(!response_below, |panel| panel.border_l_1())
                 .border_color(cx.theme().border)
-                .child(output(&tab.results, running, cx).min_h(px(225.)));
+                .child(output(tab, cx).min_h(px(225.)));
             if let (Document::File(code), Some(assist)) = (&tab.document, &tab.assist) {
                 let form = &assist.form;
+                let min_height = px(if form.section == 8 { 480. } else { 310. });
                 let panel = column()
                     .size_full()
                     .id("assist-panel")
                     .test_support()
-                    .track_scroll(&assist.panel)
+                    .track_scroll(&form.panel)
                     .overflow_x_scroll()
                     .overflow_y_scroll()
-                    .child(
-                        form_view(form, Some(&assist.scroll), cx)
-                            .min_w(px(378.))
-                            .min_h(px(if form.section == 8 { 480. } else { 310. })),
-                    );
-                let right = v_resizable("assist-split")
+                    .child(form_view(form, true, cx).min_w(px(210.)).min_h(min_height));
+                let (right, form_min, response_min) = if stacked {
+                    (
+                        fit::split("assist-stacked", true, Fit::Content { min_height }, w, cx),
+                        px(135.),
+                        px(100.),
+                    )
+                } else {
+                    (
+                        fit::split(
+                            "assist-side-by-side",
+                            false,
+                            Fit::Content { min_height },
+                            w,
+                            cx,
+                        ),
+                        px(210.),
+                        px(210.),
+                    )
+                };
+                let right = right
                     .child(
                         resizable_panel()
-                            .size_range(px(135.)..Pixels::MAX)
+                            .size_range(form_min..Pixels::MAX)
                             .child(panel),
                     )
                     .child(
                         resizable_panel()
-                            .size_range(px(100.)..Pixels::MAX)
+                            .size_range(response_min..Pixels::MAX)
                             .child(response),
+                    );
+                let right = div()
+                    .id("assist-layout")
+                    .size_full()
+                    .overflow_x_scroll()
+                    .child(
+                        div()
+                            .size_full()
+                            .when(!stacked, |d| d.min_w(form_min + response_min))
+                            .child(right),
                     );
                 return view.child(
                     column()
@@ -2813,30 +3543,27 @@ impl Workspace {
                         .flex_1()
                         .child(
                             split
-                                .child(
-                                    resizable_panel()
-                                        .size_range(min..Pixels::MAX)
-                                        .child(request),
-                                )
+                                .child(left.child(request))
                                 .child(resizable_panel().size_range(min..Pixels::MAX).child(right)),
                         )
-                        .child(assist.outline(code, cx.theme().ring)),
+                        .children(
+                            tab.test_outline(stacked, cx)
+                                .or_else(|| assist.linked.then(|| assist.outline(code, cx))),
+                        ),
                 );
             }
             return view.child(
-                column().flex_1().child(
-                    split
-                        .child(
-                            resizable_panel()
-                                .size_range(min..Pixels::MAX)
-                                .child(request),
-                        )
-                        .child(
+                column()
+                    .relative()
+                    .flex_1()
+                    .child(
+                        split.child(left.child(request)).child(
                             resizable_panel()
                                 .size_range(min..Pixels::MAX)
                                 .child(response),
                         ),
-                ),
+                    )
+                    .children(tab.test_outline(vertical, cx)),
             );
         }
         view.child(body)
@@ -2907,6 +3634,74 @@ impl Workspace {
         });
     }
 
+    fn about(&self, w: &mut Window, cx: &mut Cx) {
+        let versions = cx.new(|_| [None, None]);
+        for (i, name) in ["hurl", "hurlfmt"].into_iter().enumerate() {
+            let path = self.settings.prefs.hurl_path.clone();
+            let task = cx.background_spawn(async move {
+                let program = if name == "hurl" {
+                    runner::locate(name, &path)
+                } else {
+                    runner::locate_hurlfmt(&path)
+                };
+                let program = program.ok_or_else(|| format!("{name} binary not found"))?;
+                runner::version_output(&program)
+            });
+            let versions = versions.clone();
+            cx.spawn_in(w, async move |this, cx| {
+                let output = task.await;
+                let _ = this.update_in(cx, |_, w, cx| {
+                    versions.update(cx, |versions, _| versions[i] = Some(output));
+                    w.refresh();
+                });
+            })
+            .detach();
+        }
+        w.open_alert_dialog(cx, move |dialog, w, cx| {
+            let outputs = versions.read(cx);
+            dialog
+                .centered()
+                .width(px(620.))
+                .title(concat!("Hurl UI ", env!("CARGO_PKG_VERSION")))
+                .child(
+                    column()
+                        .id("tool-versions")
+                        .max_h(w.viewport_size().height * 0.55)
+                        .overflow_y_scroll()
+                        .children(
+                            ["hurl --version", "hurlfmt --version"]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, command)| {
+                                    let (text, color) = match &outputs[i] {
+                                        Some(Ok(text)) => (text.as_str(), cx.theme().foreground),
+                                        Some(Err(error)) => (error.as_str(), cx.theme().danger),
+                                        None => ("Loading...", cx.theme().muted_foreground),
+                                    };
+                                    column()
+                                        .flex_none()
+                                        .gap_1()
+                                        .child(caption(command, cx))
+                                        .child(
+                                            div()
+                                                .id(("version-output", i))
+                                                .test_support()
+                                                .aria_label(text.to_owned())
+                                                .rounded_md()
+                                                .p_2()
+                                                .bg(cx.theme().sidebar)
+                                                .font_family(cx.theme().mono_font_family.clone())
+                                                .text_sm()
+                                                .text_color(color)
+                                                .child(text.to_owned()),
+                                        )
+                                }),
+                        ),
+                )
+                .ok_text("Close")
+        });
+    }
+
     fn change_theme(&mut self, w: &mut Window, cx: &mut Cx) -> Outcome {
         self.settings.prefs.theme = match self.settings.prefs.theme.as_str() {
             "system" => "dark",
@@ -2931,6 +3726,14 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Cx) -> impl IntoElement {
+        if let Some(tab) = self
+            .tabs
+            .get_mut(self.active)
+            .filter(|t| t.form().is_some())
+        {
+            let dirty = tab.form_dirty().clone();
+            tab.edit_form().ensure_empty_row(&dirty, window, cx);
+        }
         let vertical = self.settings.prefs.layout == "vertical";
         let compact = window.viewport_size().width < px(960.);
         let theme = match self.settings.prefs.theme.as_str() {
@@ -2938,6 +3741,17 @@ impl Render for Workspace {
             "light" => IconName::Sun,
             _ => IconName::Monitor,
         };
+        let rotation = transition(
+            "logo-rotation",
+            if self.logo_hovered {
+                std::f32::consts::PI
+            } else {
+                0.
+            },
+            Transition::new(cx.theme().motion.duration_slow),
+            window,
+            cx,
+        );
         let bar = line()
             .flex_none()
             .h(px(46.))
@@ -2946,11 +3760,34 @@ impl Render for Workspace {
             .border_b_1()
             .border_color(cx.theme().border)
             .child(
-                Icon::new(IconName::ArrowRightLeft)
-                    .size(px(22.))
-                    .text_color(cx.theme().ring),
+                line()
+                    .id("about")
+                    .test_support()
+                    .aria_label("About Hurl UI")
+                    .flex_none()
+                    .mr_3()
+                    .cursor_pointer()
+                    .hover(|d| d.text_color(cx.theme().ring))
+                    .tooltip(|w, cx| Tooltip::new("About Hurl UI").build(w, cx))
+                    .on_hover(cx.listener(|ui, hovered: &bool, _, cx| {
+                        ui.logo_hovered = *hovered;
+                        cx.notify();
+                    }))
+                    .on_click(cx.listener(|ui, _, w, cx| ui.about(w, cx)))
+                    .child(
+                        Icon::new(IconName::ArrowRightLeft)
+                            .rotate(gpui_kit::radians(rotation))
+                            .size(px(22.))
+                            .text_color(cx.theme().ring),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(23.))
+                            .line_height(px(22.))
+                            .font_weight(FontWeight::BOLD)
+                            .child("Hurl UI"),
+                    ),
             )
-            .child(div().mr_3().font_weight(FontWeight::BOLD).child("Hurl UI"))
             .child(
                 tool(
                     "sidebar",
@@ -3139,6 +3976,14 @@ impl Render for Workspace {
                             .track_scroll(&self.tab_scroll)
                             .children(self.tabs.iter().enumerate().map(|(i, tab)| {
                                 let active = i == self.active;
+                                let icon = match &tab.document {
+                                    Document::Runner => Some(object_icon(IconName::FolderOpen, cx)),
+                                    Document::File(_) => Some(object_icon(IconName::FileText, cx)),
+                                    Document::Entry(form) => {
+                                        Some(method_badge(&form.method.read(cx).value(), cx))
+                                    }
+                                    _ => None,
+                                };
                                 let label = basename(&tab.title).to_owned();
                                 let request_name = match &tab.document {
                                     Document::Entry(form) => form.entry.name(),
@@ -3163,6 +4008,9 @@ impl Render for Workspace {
                                 .accessibility_label(label.clone())
                                 .when(tab.save_error.is_some(), |b| {
                                     b.child(div().size(px(7.)).rounded_full().bg(cx.theme().danger))
+                                })
+                                .when_some(icon, |b, icon| {
+                                    b.child(icon.id(("tab-icon", i)).test_support())
                                 })
                                 .child(div().max_w(px(180.)).truncate().child(label));
                                 line()
@@ -3208,12 +4056,13 @@ impl Render for Workspace {
                     ),
             );
         }
-        body = body.child(self.content(cx));
         let min_width = px(260.);
-        let max_width = (window.viewport_size().width - px(470.)).clamp(min_width, px(480.));
+        let max_width = (window.viewport_size().width - px(470.)).max(min_width);
         let width = px(self.settings.sidebar_width.unwrap_or(344.)).clamp(min_width, max_width);
+        let available = window.viewport_size().width - if self.sidebar { width } else { px(0.) };
+        body = body.child(self.content(available, window, cx));
         let main = column().flex_1().child(
-            h_resizable("workspace")
+            fit::split("workspace", false, Fit::Sidebar, window, cx)
                 .child(
                     resizable_panel()
                         .size(width)
@@ -3222,18 +4071,7 @@ impl Render for Workspace {
                         .visible(self.sidebar)
                         .child(self.sidebar(width, cx)),
                 )
-                .child(resizable_panel().child(body))
-                .on_resize(
-                    cx.listener(|ui, state: &gpui_kit::Entity<ResizableState>, _, cx| {
-                        if ui.sidebar
-                            && let Some(width) = state.read(cx).sizes().first()
-                        {
-                            ui.settings.sidebar_width = Some(f32::from(*width));
-                            ui.persist();
-                            cx.notify();
-                        }
-                    }),
-                ),
+                .child(resizable_panel().child(body)),
         );
         div()
             .flex()
@@ -3244,6 +4082,7 @@ impl Render for Workspace {
             .text_sm()
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(|ui, event: &gpui_kit::KeyDownEvent, _, cx| {
+                ui.clear_file_help(cx);
                 if event.keystroke.key == "escape"
                     && (ui.folder_menu.is_some() || ui.folder_press.is_some())
                 {

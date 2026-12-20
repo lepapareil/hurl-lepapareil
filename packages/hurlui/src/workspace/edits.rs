@@ -229,10 +229,11 @@ impl Tab {
     }
 
     pub fn refresh_hurl(&mut self, source: &str, w: &mut Window, cx: &mut Context<Workspace>) {
+        self.results.linked_test = None;
         match &mut self.document {
             Document::File(code) => {
-                self.request_lines.take();
-                let line = self.assist.as_ref().map(|a| a.line);
+                self.file_index.take();
+                self.line_width.take();
                 code.update(cx, |state, cx| {
                     let position = state.cursor();
                     let (range, inserted) = text_change(&state.value(), source);
@@ -249,8 +250,14 @@ impl Tab {
                     state.set_selected_range(pos..pos, cx);
                     state.set_scroll_offset(offset, cx);
                 });
-                self.assist = line.and_then(|line| {
-                    super::assist::Assist::from_line(code.read(cx).value(), line, None, w, cx)
+                self.assist = self.assist.as_ref().and_then(|assist| {
+                    super::assist::Assist::from_line(
+                        code.read(cx).value(),
+                        assist.line,
+                        super::assist::FieldTarget::Section(assist.linked),
+                        w,
+                        cx,
+                    )
                 });
             }
             Document::Entry(form) => {
@@ -331,6 +338,9 @@ impl Workspace {
         for i in 0..self.tabs.len() {
             let tab = &mut self.tabs[i];
             let changed = tab.dirty.take_change();
+            if changed {
+                tab.results.linked_test = None;
+            }
             if i != self.active && (changed || tab.autosave.is_some()) {
                 self.flush_pending(i, w, cx);
             } else if changed {

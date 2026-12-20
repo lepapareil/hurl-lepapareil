@@ -173,9 +173,7 @@ fn autosave_and_undo_follow_the_file_across_views_and_reopened_tabs(cx: &mut Tes
     settings
         .collections
         .push(dir.path().to_str().unwrap().into());
-    settings
-        .expanded
-        .insert(path.to_str().unwrap().into(), true);
+    settings.show_requests = true;
     settings.save(dir.path()).unwrap();
     let (handle, ui) = mount(dir.path(), cx);
     let open = |i: usize, cx: &mut TestAppContext| {
@@ -312,10 +310,11 @@ fn assisted_file_edits_the_clicked_header_and_autosaves(cx: &mut TestAppContext)
             .assist
             .as_ref()
             .expect("request inspector");
+        assert!(w.try_find("assist").is_none());
         assert_eq!((assist.form.entry.index, assist.form.section), (2, 1));
         assert_eq!(w.find(("value", 1usize)).value(), Some("second"));
         assert!(
-            w.find("response-panel").bounds().top() >= w.find("assist-panel").bounds().bottom()
+            w.find("response-panel").bounds().left() >= w.find("assist-panel").bounds().right()
         );
         w.press("secondary-a", cx);
         w.input("third", cx);
@@ -342,6 +341,7 @@ fn assisted_file_edits_the_clicked_header_and_autosaves(cx: &mut TestAppContext)
     advance(cx, 300);
     assert_eq!(fs::read_to_string(&path).unwrap(), expected);
     cx.update_window(handle.into(), |_, w, cx| {
+        assert_eq!(ui.read(cx).tabs[0].message, "Ready");
         w.press("secondary-z", cx);
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
@@ -362,10 +362,133 @@ fn assisted_file_edits_the_clicked_header_and_autosaves(cx: &mut TestAppContext)
         assert_eq!((form.entry.index, form.section), (2, 9));
         assert_eq!(w.find("url").value(), Some("https://example.org/b"));
         assert!(w.try_find("expand-request").is_none());
+        let left = w.find("response-panel").bounds().left();
+        w.double_click("fit-side-by-side", cx);
+        w.render_frame(cx);
+        assert!(w.find("response-panel").bounds().left() < left);
+        w.click("layout", cx);
+        w.render_frame(cx);
+        let top = w.find("response-panel").bounds().top();
+        w.double_click("fit-stacked", cx);
+        w.render_frame(cx);
+        assert!(w.find("response-panel").bounds().top() < top);
+        assert!(ui.read(cx).tabs[1].form().unwrap().scroll.max_offset().y <= px(1.));
         w.click(("tab", 0usize), cx);
         w.click("expand-request", cx);
         assert_eq!(ui.read(cx).active, 1);
         assert_eq!(ui.read(cx).tabs.len(), 2);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn assisted_file_keeps_the_linked_field_without_stealing_the_raw_caret(cx: &mut TestAppContext) {
+    use gpui_kit::{Focusable, component::input::InputHitArea, point};
+    let dir = tempfile::tempdir().unwrap();
+    let source = "GET https://example.org\nHTTP 200\n[Asserts]\nstatus == 200\n";
+    fs::write(dir.path().join("short.hurl"), source).unwrap();
+    let mut settings = Settings::default();
+    settings
+        .collections
+        .push(dir.path().to_str().unwrap().into());
+    settings.save(dir.path()).unwrap();
+    let (handle, ui) = mount(dir.path(), cx);
+    cx.update_window(handle.into(), |_, w, cx| w.click(("file", 1usize), cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let super::Document::File(code) = &ui.read(cx).tabs[0].document else { panic!() };
+        let code = code.clone();
+        let raw = w.find("raw-editor").bounds();
+        w.click("layout", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("raw-editor").bounds(), raw);
+        w.click("layout", cx);
+        w.render_frame(cx);
+        let short_width = raw.size.width;
+        let editor = code.read(cx);
+        let y = editor.row_bounds(3).unwrap().center().y;
+        let start = source.find("status").unwrap();
+        let at = |column| {
+            (0..short_width.as_f32() as usize).map(|x| point(raw.left()+px(x as f32), y))
+                .find(|p| matches!(editor.hit_test(*p).map(|h| h.area), Some(InputHitArea::Text {offset, ..}) if offset == start + column))
+                .unwrap() - raw.origin
+        };
+        let clicks = [at(2), at(7), at(12)];
+        w.click_at("raw-editor", clicks[0], cx);
+        w.render_frame(cx);
+        assert!(w.find("response-panel").bounds().left() >= w.find("assist-panel").bounds().right());
+        w.click("layout", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("raw-editor").bounds(), raw);
+        let panel = w.find("assist-panel").bounds();
+        assert!(w.find("response-panel").bounds().top() >= panel.bottom());
+        assert!(panel.size.width > short_width);
+        w.press("secondary-j", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("raw-editor").bounds(), raw);
+        assert!(w.find("response-panel").bounds().left() >= w.find("assist-panel").bounds().right());
+        w.press("secondary-j", cx);
+        w.render_frame(cx);
+        for (i, click) in clicks.into_iter().enumerate() {
+            w.click_at("raw-editor", click, cx);
+            w.render_frame(cx);
+            let form = ui.read(cx).tabs[0].form().unwrap();
+            let row = &form.asserts[0];
+            assert_eq!(form.marked, Some([row.query.entity_id(),row.predicate.entity_id(),row.value.entity_id()][i]));
+            assert!(code.read(cx).focus_handle(cx).is_focused(w));
+            assert!(ui.read(cx).tabs[0].assist.as_ref().unwrap().linked);
+        }
+        w.click(("section", 2usize), cx);
+        w.render_frame(cx);
+        assert!(!ui.read(cx).tabs[0].assist.as_ref().unwrap().linked);
+        assert!(ui.read(cx).tabs[0].form().unwrap().marked.is_none());
+        w.click_at("raw-editor", clicks[0], cx);
+        w.render_frame(cx);
+        assert!(ui.read(cx).tabs[0].assist.as_ref().unwrap().linked);
+        w.click(("assert-query", 1usize), cx);
+        w.render_frame(cx);
+        assert!(!ui.read(cx).tabs[0].assist.as_ref().unwrap().linked);
+        let divider = point(panel.left(), panel.center().y);
+        let resized = divider + point(px(55.), px(0.));
+        w.pointer_move(divider, None, cx);
+        w.pointer_down(divider, MouseButton::Left, cx);
+        w.pointer_move(resized, Some(MouseButton::Left), cx);
+        w.pointer_up(resized, MouseButton::Left, cx);
+        w.render_frame(cx);
+        assert!(w.find("raw-editor").bounds().size.width > short_width + px(40.));
+        w.double_click("fit-file-split", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("raw-editor").bounds().size.width, short_width);
+        w.double_click("fit-assist-stacked", cx);
+        w.render_frame(cx);
+        let fitted = w.find("assist-panel").bounds();
+        let form = ui.read(cx).tabs[0].form().unwrap();
+        assert!(fitted.size.height > panel.size.height);
+        assert!(form.panel.max_offset().y <= px(1.));
+        assert!(form.scroll.max_offset().y <= px(1.));
+        w.double_click("fit-assist-stacked", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("assist-panel").bounds(), fitted);
+        w.click("layout", cx);
+        w.render_frame(cx);
+        let before = w.find("assist-panel").bounds().size.width;
+        w.double_click("fit-assist-side-by-side", cx);
+        w.render_frame(cx);
+        assert!(w.find("assist-panel").bounds().size.width > before);
+        assert_eq!(w.find("raw-editor").bounds(), raw);
+        w.click("layout", cx);
+        code.update(cx, |state, cx| {
+            state.replace_all(format!("{source}{}# {}\n", "\n".repeat(80), "a".repeat(46)), w, cx);
+        });
+    }).unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let width = w.find("raw-editor").bounds().size.width;
+        assert!(width > px(350.), "off-screen line ignored: {width:?}");
+        assert!(w.find("response-panel").bounds().size.width >= px(378.));
     })
     .unwrap();
 }
@@ -479,6 +602,12 @@ fn restore_order_and_selection_without_edit_history_or_results(cx: &mut TestAppC
     fs::write(&last, "GET https://example.org/c\n").unwrap();
     let mut settings = Settings::default();
     settings.collections.push(root.into());
+    settings.show_requests = true;
+    for file in [&path, &missing, &last] {
+        settings
+            .expanded
+            .insert(file.to_str().unwrap().into(), false);
+    }
     settings.save(dir.path()).unwrap();
     let (handle, ui) = mount(dir.path(), cx);
     for index in [1usize, 2, 3, 4] {
@@ -548,6 +677,220 @@ fn restore_order_and_selection_without_edit_history_or_results(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
+fn roots_have_inset_separators_and_curl_import_is_modal(cx: &mut TestAppContext) {
+    use gpui_kit::component::WindowExt;
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = Settings {
+        show_requests: true,
+        ..Settings::default()
+    };
+    for parent in ["first", "second"] {
+        let root = dir.path().join(parent).join("api");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("users.hurl"), "GET https://example.org/list\n").unwrap();
+        settings.collections.push(root.to_str().unwrap().into());
+    }
+    settings.save(dir.path()).unwrap();
+    let (handle, ui) = mount(dir.path(), cx);
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let root = w.find(("file", 3usize)).bounds();
+        let rule = w.find(("root-separator", 3usize)).bounds();
+        assert!(rule.left() > root.left() && rule.right() < root.right());
+        assert_eq!(rule.size.height, px(1.));
+        for i in 0..3usize {
+            assert!(w.try_find(("root-separator", i)).is_none());
+        }
+    })
+    .unwrap();
+    for i in [2usize, 1] {
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.hover(("file", i), cx);
+            w.click(("Import cURL", i), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.has_active_dialog(cx) && ui.read(cx).prompt.is_none());
+            assert!(w.find("curl-command").visible());
+            if i == 2 || hurlui_core::runner::locate_hurlfmt("").is_none() {
+                w.press("escape", cx);
+            } else {
+                w.click("ok", cx);
+                w.render_frame(cx);
+                assert!(w.find("import-error").visible());
+                w.click("curl-command", cx);
+                w.input(
+                    "curl -H 'Accept: application/json' \\\n  https://example.org/imported",
+                    cx,
+                );
+                w.click("ok", cx);
+            }
+            assert!(!w.has_active_dialog(cx));
+        })
+        .unwrap();
+        advance(cx, 450);
+    }
+    let file = |parent| fs::read_to_string(dir.path().join(parent).join("api/users.hurl")).unwrap();
+    if hurlui_core::runner::locate_hurlfmt("").is_some() {
+        assert!(
+            file("first").contains("GET https://example.org/imported\nAccept: application/json")
+        );
+    }
+    assert_eq!(file("second"), "GET https://example.org/list\n");
+}
+
+#[gpui_kit::test]
+fn explorer_toggles_files_and_nested_requests(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("api/users");
+    fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("list.hurl");
+    fs::write(
+        &file,
+        "GET https://example.org/list\n\nPOST https://example.org/create\n",
+    )
+    .unwrap();
+    let mut settings = Settings::default();
+    settings
+        .collections
+        .push(dir.path().to_str().unwrap().into());
+    settings
+        .expanded
+        .insert(file.to_str().unwrap().into(), true);
+    settings.save(dir.path()).unwrap();
+    let (handle, ui) = mount(dir.path(), cx);
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("fold-folders").is_none());
+        assert!(w.try_find("unfold-folders").is_none());
+        w.click(("expand", 1usize), cx);
+        w.click(("expand", 2usize), cx);
+        w.render_frame(cx);
+        assert_eq!(ui.read(cx).rows.len(), 4);
+        assert!(w.try_find(("expand", 3usize)).is_none());
+        w.click("filter", cx);
+        w.input("/create", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(ui.read(cx).rows.len(), 4);
+        assert_eq!(w.find(("file", 3usize)).label(), Some("list.hurl"));
+        w.press("secondary-a", cx);
+        w.press("backspace", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    for (item, files, requests, count) in [
+        (2, true, true, 6),
+        (1, false, true, 3),
+        (1, true, true, 6),
+        (2, true, false, 4),
+    ] {
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.click("tree-view", cx);
+            for _ in 0..item {
+                w.press("down", cx);
+            }
+            w.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.try_find(("expand", 3usize)).is_some(), files && requests);
+            assert_eq!(ui.read(cx).rows.len(), count);
+            assert!(ui.read(cx).tabs.is_empty());
+        })
+        .unwrap();
+        let saved = Settings::load(dir.path()).unwrap();
+        assert_eq!(!saved.hide_files, files);
+        assert_eq!(saved.show_requests, requests);
+    }
+}
+
+#[gpui_kit::test]
+fn double_click_fits_hidden_viewport_rows_and_shrinks_after_collapse(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("api");
+    fs::create_dir(&folder).unwrap();
+    for i in 0..30 {
+        fs::create_dir(folder.join(format!("{i:02}"))).unwrap();
+    }
+    let name = format!("z-{}.hurl", "W".repeat(32));
+    fs::write(folder.join(&name), "GET https://example.org\n").unwrap();
+    let mut settings = Settings::default();
+    settings
+        .collections
+        .push(dir.path().to_str().unwrap().into());
+    settings
+        .expanded
+        .insert(folder.to_str().unwrap().into(), true);
+    settings.save(dir.path()).unwrap();
+    let (handle, ui) = mount(dir.path(), cx);
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find(("file", 32usize)).is_none());
+        let before = w.find("fit-workspace").bounds().center().x;
+        w.double_click("fit-workspace", cx);
+        w.render_frame(cx);
+        let wide = w.find("fit-workspace").bounds().center().x;
+        assert!(wide > before, "{before:?} -> {wide:?}");
+        assert_eq!(ui.read(cx).rows.last().unwrap().text, name);
+        w.click(("expand", 1usize), cx);
+        w.render_frame(cx);
+        w.double_click("fit-workspace", cx);
+        w.render_frame(cx);
+        assert!(w.find("fit-workspace").bounds().center().x < before);
+        assert_eq!(
+            Settings::load(dir.path()).unwrap().sidebar_width,
+            ui.read(cx).settings.sidebar_width
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn explorer_scrollbar_drags_to_the_last_folder(cx: &mut TestAppContext) {
+    use gpui_kit::{component::scroll::ScrollbarHandle, point};
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..100 {
+        fs::create_dir(dir.path().join(format!("api-{i:02}"))).unwrap();
+    }
+    let mut settings = Settings::default();
+    settings
+        .collections
+        .push(dir.path().to_str().unwrap().into());
+    settings.save(dir.path()).unwrap();
+    let (handle, ui) = mount(dir.path(), cx);
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let bounds = ui.read(cx).tree_scroll.viewport_bounds();
+        assert_eq!(ui.read(cx).rows.len(), 101);
+        let thumb = point(bounds.right() + px(4.), bounds.top() + px(15.));
+        let bottom = point(thumb.x, bounds.bottom() - px(2.));
+        assert!(w.try_find(("file", 100usize)).is_none());
+        w.pointer_move(thumb, None, cx);
+        w.pointer_down(thumb, MouseButton::Left, cx);
+        w.pointer_move(bottom, Some(MouseButton::Left), cx);
+        w.pointer_up(bottom, MouseButton::Left, cx);
+        w.render_frame(cx);
+        let scroll = &ui.read(cx).tree_scroll;
+        assert!(
+            w.try_find(("file", 100usize)).is_some_and(|r| r.visible()),
+            "viewport: {bounds:?}, thumb: {thumb:?}, content: {:?}, offset: {:?}",
+            scroll.content_size(),
+            scroll.offset()
+        );
+        assert!(ui.read(cx).tabs.is_empty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn only_chevrons_toggle_folders_and_files(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().join("api");
@@ -558,6 +901,10 @@ fn only_chevrons_toggle_folders_and_files(cx: &mut TestAppContext) {
     settings
         .collections
         .push(dir.path().to_str().unwrap().into());
+    settings.show_requests = true;
+    settings
+        .expanded
+        .insert(path.to_str().unwrap().into(), false);
     settings.save(dir.path()).unwrap();
     let (handle, ui) = mount(dir.path(), cx);
     for i in [1usize, 2] {
@@ -577,8 +924,39 @@ fn only_chevrons_toggle_folders_and_files(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     cx.update_window(handle.into(), |_, w, cx| {
-        assert_eq!(ui.read(cx).tabs.len(), 1);
-        assert_eq!(ui.read(cx).tabs[0].path, path.to_str().unwrap());
+        assert_eq!(ui.read(cx).tabs.len(), 2);
+        assert_eq!(ui.read(cx).tabs[1].path, path.to_str().unwrap());
+        w.click(("file", 1usize), cx);
+        w.render_frame(cx);
+        assert_eq!(ui.read(cx).active, 0);
+        assert!(matches!(
+            ui.read(cx).tabs[0].document,
+            super::Document::Runner
+        ));
+        assert_eq!(
+            w.find(("folder-file", 0usize)).label(),
+            Some("list.hurl: Ready")
+        );
+        assert!(!ui.read(cx).has_runs());
+        w.click(("file", 3usize), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        for (i, symbol) in ["tree-icon", "tree-icon", "method-badge"]
+            .into_iter()
+            .enumerate()
+        {
+            let icon = w.find(("tab-icon", i));
+            assert!(icon.visible());
+            assert_eq!(icon.bounds().size, w.find((symbol, i + 1)).bounds().size);
+            assert!(
+                w.find(("tab", i))
+                    .bounds()
+                    .contains(&icon.bounds().center())
+            );
+        }
         w.click(("expand", 2usize), cx);
         assert_eq!(ui.read(cx).rows.len(), 3);
         w.click(("expand", 1usize), cx);
@@ -648,6 +1026,7 @@ fn tree_swaps_icons_for_run_and_shows_other_actions_on_hover(cx: &mut TestAppCon
     .unwrap();
     let mut settings = Settings {
         sidebar_width: Some(260.),
+        show_requests: true,
         ..Settings::default()
     };
     settings.collections.push(root.into());
@@ -684,7 +1063,8 @@ fn tree_swaps_icons_for_run_and_shows_other_actions_on_hover(cx: &mut TestAppCon
             w.render_frame(cx);
             let run = w.find(("runner", i));
             assert!(run.visible());
-            assert_eq!(run.bounds(), icon);
+            assert_eq!(run.bounds().center(), icon.center());
+            assert_eq!(run.bounds().size, gpui_kit::size(px(16.), px(16.)));
             assert!(!w.try_find((icon_id, i)).is_some_and(|b| b.visible()));
             let hovered = w.find(("hover-name", i)).bounds();
             assert_eq!(hovered.origin, name.origin);
@@ -855,6 +1235,10 @@ fn drag_folder_requires_saved_descendants(cx: &mut TestAppContext) {
     fs::write(&file, "GET https://example.org\n").unwrap();
     let mut settings = Settings::default();
     settings.collections.push(root.into());
+    settings.show_requests = true;
+    settings
+        .expanded
+        .insert(file.to_str().unwrap().into(), false);
     settings
         .expanded
         .insert(folder.to_str().unwrap().into(), true);
@@ -892,6 +1276,50 @@ fn drag_folder_requires_saved_descendants(cx: &mut TestAppContext) {
         assert_eq!(ui.selected.as_ref().unwrap().path, ui.tabs[0].path);
         assert!(ui.settings.expanded[moved.to_str().unwrap()]);
     });
+}
+
+#[gpui_kit::test]
+fn logo_shows_complete_versions_and_reports_a_missing_binary(cx: &mut TestAppContext) {
+    use gpui_kit::component::WindowExt;
+    use hurlui_core::runner;
+    let dir = tempfile::tempdir().unwrap();
+    let (handle, ui) = mount(dir.path(), cx);
+    let missing = dir
+        .path()
+        .join("missing-hurl")
+        .to_string_lossy()
+        .into_owned();
+    for path in [String::new(), missing] {
+        cx.update_window(handle.into(), |_, w, cx| {
+            ui.update(cx, |ui, _| ui.settings.prefs.hurl_path = path.clone());
+            w.click("about", cx);
+        })
+        .unwrap();
+        advance(cx, 350);
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.has_active_dialog(cx));
+            for (i, program) in [runner::locate("hurl", &path), runner::locate_hurlfmt(&path)]
+                .into_iter()
+                .enumerate()
+            {
+                let output = w.find(("version-output", i));
+                let text = output.label().unwrap();
+                if let Some(program) = program {
+                    let expected = std::process::Command::new(program)
+                        .arg("--version")
+                        .output()
+                        .unwrap();
+                    assert_eq!(text, String::from_utf8_lossy(&expected.stdout).trim_end());
+                } else {
+                    assert!(text.contains("binary not found"));
+                }
+            }
+            w.press("escape", cx);
+        })
+        .unwrap();
+        advance(cx, 350);
+    }
 }
 
 #[gpui_kit::test]
@@ -970,6 +1398,10 @@ fn find_request_in_collapsed_file_and_edit_headers(cx: &mut TestAppContext) {
     settings
         .collections
         .push(dir.path().to_str().unwrap().into());
+    settings.show_requests = true;
+    settings
+        .expanded
+        .insert(path.to_str().unwrap().into(), false);
     settings.save(dir.path()).unwrap();
     let (handle, ui) = mount(dir.path(), cx);
     cx.update_window(handle.into(), |_, w, cx| {
@@ -1005,10 +1437,18 @@ fn find_request_in_collapsed_file_and_edit_headers(cx: &mut TestAppContext) {
         assert_ne!(w.find("undo").disabled(), Some(true));
         w.click("layout", cx);
         w.click(("section", 1usize), cx);
-        w.click("add-row", cx);
-        w.input("Accept", cx);
+        assert!(w.try_find(("section-count", 1usize)).is_none());
         w.click(("value", 0usize), cx);
         w.input("application/json", cx);
+        w.render_frame(cx);
+        let count = w.find(("section-count", 1usize));
+        assert_eq!(count.label(), Some("1"));
+        assert_eq!(count.bounds().size.width, count.bounds().size.height);
+        assert_eq!(w.find(("name", 1usize)).value(), Some(""));
+        w.click(("name", 0usize), cx);
+        w.input("Accept", cx);
+        w.render_frame(cx);
+        assert!(w.try_find(("name", 2usize)).is_none());
     })
     .unwrap();
     advance(cx, 300);
@@ -1031,9 +1471,7 @@ fn guided_request_rows_save_as_hurl(cx: &mut TestAppContext) {
     fs::write(&path, format!("{first}GET https://example.org/list\n[Options]\nlocation: false\ntls-min: 1.2\nHTTP 200\n[Asserts]\nbody not contains \"error\"\n")).unwrap();
     let mut settings = Settings::default();
     settings.collections.push(root);
-    settings
-        .expanded
-        .insert(path.to_str().unwrap().into(), true);
+    settings.show_requests = true;
     settings.save(dir.path()).unwrap();
     let (handle, ui) = mount(dir.path(), cx);
     cx.update_window(handle.into(), |_, w, cx| {
@@ -1043,14 +1481,15 @@ fn guided_request_rows_save_as_hurl(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.update_window(handle.into(), |_, w, cx| {
         w.render_frame(cx);
-        w.click("add-row", cx);
+        assert!(w.try_find("add-row").is_none());
         for id in ["choose-param", "choose-variable"] {
             w.click((id, 0usize), cx);
             w.press("down", cx);
             w.press("enter", cx);
         }
+        assert_eq!(w.find(("name", 1usize)).value(), Some(""));
         w.click(("section", 7usize), cx);
-        w.click("add-row", cx);
+        w.click(("name", 0usize), cx);
         w.input("code", cx);
         w.click(("choose-capture", 0usize), cx);
         w.press("down", cx);
@@ -1074,7 +1513,7 @@ fn guided_request_rows_save_as_hurl(cx: &mut TestAppContext) {
             w.find(("assert-predicate", 0usize)).value(),
             Some("not contains")
         );
-        w.click("add-assert", cx);
+        assert!(w.try_find("add-assert").is_none());
         for id in ["choose-query", "choose-predicate"] {
             w.click((id, 1usize), cx);
             w.press("down", cx);
@@ -1082,8 +1521,10 @@ fn guided_request_rows_save_as_hurl(cx: &mut TestAppContext) {
         }
         w.click(("assert-value", 1usize), cx);
         w.input("200", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find(("assert-query", 2usize)).value(), Some(""));
         w.click(("remove-assert", 0usize), cx);
-        w.click("add-assert", cx);
+        w.click(("assert-query", 1usize), cx);
         w.input("body", cx);
     })
     .unwrap();
@@ -1129,9 +1570,7 @@ fn choose_request_option(cx: &mut TestAppContext) {
     settings
         .collections
         .push(dir.path().to_str().unwrap().into());
-    settings
-        .expanded
-        .insert(path.to_str().unwrap().into(), true);
+    settings.show_requests = true;
     settings.save(dir.path()).unwrap();
     let (handle, _) = mount(dir.path(), cx);
     cx.update_window(handle.into(), |_, w, cx| {
@@ -1141,7 +1580,6 @@ fn choose_request_option(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.update_window(handle.into(), |_, w, cx| {
         w.click(("section", 10usize), cx);
-        w.click("add-row", cx);
         w.click(("choose-option", 0usize), cx);
         w.press("up", cx);
         w.press("enter", cx);
@@ -1495,6 +1933,12 @@ fn deleting_from_hover_confirms_the_unopened_request_file_and_folder(cx: &mut Te
     fs::write(dir.path().join("third.hurl"), first).unwrap();
     let mut settings = Settings::default();
     settings.collections.push(root.into());
+    settings.show_requests = true;
+    for path in [&other, &dir.path().join("third.hurl")] {
+        settings
+            .expanded
+            .insert(path.to_str().unwrap().into(), false);
+    }
     for path in [&folder, &file] {
         settings
             .expanded
@@ -1571,7 +2015,7 @@ fn edit_one_request_and_protect_external_changes(cx: &mut TestAppContext) {
     let root = dir.path().to_str().unwrap().to_string();
     let mut state = Settings::default();
     state.collections.push(root);
-    state.expanded.insert(path.to_str().unwrap().into(), true);
+    state.show_requests = true;
     state.save(dir.path()).unwrap();
     let (handle, ui) = mount(dir.path(), cx);
     cx.update_window(handle.into(), |_, w, cx| {
@@ -1760,8 +2204,9 @@ fn filter_variables_and_reject_duplicate_names(cx: &mut TestAppContext) {
     .unwrap();
     advance(cx, 300);
     cx.read(|cx| {
+        let ui = ui.read(cx);
         assert_eq!(
-            ui.read(cx).tabs[0].save_error.as_deref(),
+            ui.tabs[ui.active].save_error.as_deref(),
             Some("Duplicate variable: host")
         );
     });
@@ -1814,6 +2259,65 @@ fn switching_a_variable_to_secret_removes_it_from_the_collection(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
+fn hover_assertion_value_opens_contextual_help_without_selecting_a_request(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = "GET https://example.org\nHTTP 200\n[Asserts]\nstatus == 201 # created\n";
+    let path = dir.path().join("status.hurl");
+    fs::write(&path, source).unwrap();
+    let mut settings = Settings::default();
+    settings
+        .collections
+        .push(dir.path().to_str().unwrap().into());
+    settings.save(dir.path()).unwrap();
+    let (handle, ui) = mount(dir.path(), cx);
+    cx.update_window(handle.into(), |_, w, cx| w.click(("file", 1usize), cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let super::Document::File(code) = &ui.read(cx).tabs[0].document else {
+            panic!()
+        };
+        let start = source.find("201").unwrap();
+        let at = code
+            .read(cx)
+            .range_to_bounds(&(start..start + 3))
+            .unwrap()
+            .center();
+        w.pointer_move(at, None, cx);
+        w.render_frame(cx);
+        assert!(w.try_find("raw-help").is_none());
+    })
+    .unwrap();
+    advance(cx, 600);
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("raw-help").visible());
+        w.hover("raw-help", cx);
+        w.click("raw-help", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(
+            w.find("raw-help-content")
+                .label()
+                .unwrap()
+                .contains("201 Created")
+        );
+        assert!(ui.read(cx).tabs[0].assist.is_none());
+        w.press("escape", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("raw-help-content").is_none());
+    })
+    .unwrap();
+    assert_eq!(fs::read_to_string(path).unwrap(), source);
+}
+
+#[gpui_kit::test]
 fn complete_a_section_in_the_file_editor(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("draft.hurl");
@@ -1837,11 +2341,9 @@ fn complete_a_section_in_the_file_editor(cx: &mut TestAppContext) {
             panic!()
         };
         let editor = editor.clone();
-        w.click("fold", cx);
-        assert!(editor.read(cx).display_map().is_buffer_line_hidden(2));
-        assert!(!editor.read(cx).display_map().is_buffer_line_hidden(3));
-        w.click("unfold", cx);
-        assert!(!editor.read(cx).display_map().is_buffer_line_hidden(2));
+        for id in ["fold", "unfold", "complete"] {
+            assert!(w.try_find(id).is_none());
+        }
         editor.update(cx, |editor, cx| {
             editor.focus(w, cx);
             let end = editor.value().len();
@@ -1988,7 +2490,61 @@ fn stop_only_one_tab_and_inspect_the_other_after_reindexing(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
-fn raw_run_replaces_only_the_method_line_number_after_folding(cx: &mut TestAppContext) {
+fn waterfall_keeps_short_phases_inside_the_track(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (handle, ui) = mount(dir.path(), cx);
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.click("preferences", cx);
+        ui.update(cx, |ui, cx| {
+            let tab = &mut ui.tabs[0];
+            tab.document = super::Document::Runner;
+            let report = serde_json::json!({"success":true,"entries":[{"calls":[
+                {"timings":{
+                    "begin_call":"2026-01-01T00:00:00Z", "total":1000000, "name_lookup":1,
+                    "connect":2, "app_connect":0, "pre_transfer":3, "start_transfer":999999
+                }},
+                {"timings":{
+                    "begin_call":"2026-01-01T00:00:01Z", "total":216470, "name_lookup":67190,
+                    "connect":88320, "app_connect":159600, "pre_transfer":159718, "start_transfer":177940
+                }}
+            ]}]});
+            tab.results.insert(0, report, w, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click(("response", 5usize), cx);
+        w.render_frame(cx);
+        let mut exchange = w.within(("exchange", 0usize));
+        let total = exchange.find("total-bar").bounds();
+        let mut end = total.left();
+        for phase in [0usize, 1, 3, 4, 5] {
+            let bar = exchange.within(("phase", phase)).find("phase-bar");
+            assert!(bar.bounds().size.width >= px(16.));
+            assert_eq!(bar.bounds().left(), end, "phase {phase}");
+            end = bar.bounds().right();
+            if phase != 4 {
+                assert!(bar.label().unwrap().ends_with("1 µs"));
+            }
+        }
+        assert_eq!(end, total.right());
+        assert!(
+            exchange
+                .within(("phase", 2usize))
+                .try_find("phase-bar")
+                .is_none()
+        );
+        let mut next = w.within(("exchange", 1usize));
+        let setup = next.within(("phase", 3usize)).find("phase-bar");
+        let wait = next.within(("phase", 4usize)).find("phase-bar");
+        assert_eq!(setup.label(), Some("Setup: 118 µs"));
+        assert_eq!(setup.bounds().right(), wait.bounds().left());
+        assert!(next.within(("phase", 5usize)).find("phase-bar").bounds().right() <= next.find("total-bar").bounds().right());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn raw_run_replaces_only_the_method_line_number_after_scrolling(cx: &mut TestAppContext) {
     use gpui_kit::component::input::{GutterColumn, InputHitArea};
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("gutter.hurl");
@@ -2012,12 +2568,9 @@ fn raw_run_replaces_only_the_method_line_number_after_folding(cx: &mut TestAppCo
             panic!()
         };
         let code = code.clone();
-        let initial = code.read(cx).row_bounds(8).unwrap();
-        w.click("fold", cx);
         w.hover(("raw-method", 8usize), cx);
         w.render_frame(cx);
         let row = code.read(cx).row_bounds(8).unwrap();
-        assert!(row.top() < initial.top());
         let run = w.find(("raw-run", 8usize));
         assert!(run.visible());
         assert!(row.contains(&run.bounds().center()));
@@ -2145,7 +2698,11 @@ fn run_hovered_file_opens_once_and_executes_the_whole_file(cx: &mut TestAppConte
         assert_eq!(workspace.tabs[2].results.reports[&0]["success"], true);
         assert!(workspace.tabs[1].assist.is_none());
         w.click(("tab", 1usize), cx);
-        w.click(("expand", 1usize), cx);
+        w.click("tree-view", cx);
+        w.press("down", cx);
+        w.press("down", cx);
+        w.press("enter", cx);
+        w.render_frame(cx);
         w.hover(("file", 3usize), cx);
         w.click(("runner", 3usize), cx);
     })
@@ -2175,6 +2732,99 @@ fn run_hovered_file_opens_once_and_executes_the_whole_file(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
+fn folder_run_uses_filtered_files_regardless_of_view_and_keeps_chained_requests(
+    cx: &mut TestAppContext,
+) {
+    if hurlui_core::runner::locate("hurl", "").is_none() {
+        eprintln!("hurl not found: skipping HTTP test");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let address = server.server_addr();
+    for name in ["users", "users-old"] {
+        let folder = dir.path().join(name);
+        fs::create_dir(&folder).unwrap();
+        fs::write(
+            folder.join("list.hurl"),
+            format!("GET http://{address}/{name}/first\n\nGET http://{address}/{name}/last\n"),
+        )
+        .unwrap();
+    }
+    let mut settings = Settings::default();
+    settings
+        .collections
+        .push(dir.path().to_str().unwrap().into());
+    settings.hide_files = true;
+    settings.save(dir.path()).unwrap();
+    let (handle, ui) = mount(dir.path(), cx);
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.click(("file", 0usize), cx);
+        w.click("filter", cx);
+        w.input("^USERS$", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find("filter").value(), Some("^USERS$"));
+        assert!(ui.read(cx).tabs[0].results.files.is_empty());
+        w.click("filter-regex", cx);
+        w.render_frame(cx);
+        assert_eq!(ui.read(cx).rows.len(), 2);
+        assert_eq!(ui.read(cx).tabs[0].results.files, ["users/list.hurl"]);
+        w.press("secondary-a", cx);
+        w.input("[", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("filter-error").visible());
+        ui.update(cx, |ui, cx| {
+            assert!(ui.run(w, cx).unwrap_err().contains("Invalid filter"));
+            assert!(!ui.has_runs());
+        });
+        w.press("secondary-a", cx);
+        w.input("/users/last$", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("filter-error").is_none());
+        assert_eq!(ui.read(cx).tabs[0].results.files, ["users/list.hurl"]);
+    })
+    .unwrap();
+    let http = std::thread::spawn(move || {
+        for path in ["/users/first", "/users/last"] {
+            let request = server
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            assert_eq!(request.url(), path);
+            request.respond(tiny_http::Response::empty(200)).unwrap();
+        }
+    });
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.hover(("file", 0usize), cx);
+        w.click(("runner", 0usize), cx);
+        assert_eq!(ui.read(cx).tabs[0].results.files, ["users/list.hurl"]);
+        w.click("filter", cx);
+        w.press("secondary-a", cx);
+        w.press("backspace", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    http.join().unwrap();
+    cx.read(|cx| {
+        let results = &ui.read(cx).tabs[0].results;
+        assert_eq!(results.files, ["users/list.hurl"]);
+        assert_eq!(results.passed, 1);
+    });
+}
+
+#[gpui_kit::test]
 fn hold_folder_run_chooses_mode_without_starting_the_default(cx: &mut TestAppContext) {
     if hurlui_core::runner::locate("hurl", "").is_none() {
         eprintln!("hurl not found: skipping HTTP test");
@@ -2187,6 +2837,11 @@ fn hold_folder_run_chooses_mode_without_starting_the_default(cx: &mut TestAppCon
     for path in ["a.hurl", "b.hurl", "nested/c.hurl"] {
         fs::write(folder.join(path), "GET http://127.0.0.1:0/never\n").unwrap();
     }
+    fs::write(
+        folder.join("excluded.hurl"),
+        "GET http://127.0.0.1:0/other\n",
+    )
+    .unwrap();
     let mut settings = Settings::default();
     settings
         .collections
@@ -2194,6 +2849,12 @@ fn hold_folder_run_chooses_mode_without_starting_the_default(cx: &mut TestAppCon
     settings.prefs.options.insert("jobs".into(), 1.into());
     settings.save(dir.path()).unwrap();
     let (handle, ui) = mount(dir.path(), cx);
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.click("filter", cx);
+        w.input("never", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
     for action in ["dismiss", "run-parallel", "run-sequential"] {
         let position = cx
             .update_window(handle.into(), |_, w, cx| {
@@ -2278,6 +2939,22 @@ fn folder_results_follow_file_order_when_jobs_finish_out_of_order(cx: &mut TestA
         };
         complete(2, w, cx);
         complete(0, w, cx);
+        let left = w.find("response-panel").bounds().left();
+        w.double_click("fit-side-by-side", cx);
+        w.render_frame(cx);
+        assert!(w.find("response-panel").bounds().left() < left);
+        w.click("layout", cx);
+        w.render_frame(cx);
+        w.double_click("fit-stacked", cx);
+        w.render_frame(cx);
+        let last = w.find(("folder-method", 3usize)).bounds();
+        let bottom = w.find("response-panel").bounds().top();
+        assert!(
+            (bottom - last.bottom() - px(12.)).abs() <= px(1.),
+            "{last:?}, {bottom:?}"
+        );
+        w.click("layout", cx);
+        w.render_frame(cx);
         assert_eq!(w.find(("folder-file", 2usize)).selected(), Some(true));
         w.click("Previous", cx);
         assert_eq!(w.find(("folder-file", 0usize)).selected(), Some(true));
@@ -2304,8 +2981,14 @@ fn run_hovered_folder_and_inspect_all_files(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().join("api");
     fs::create_dir_all(folder.join("nested")).unwrap();
+    let address = server.server_addr();
+    let source = format!(
+        "POST http://{address}/create\nHTTP 200\n\nGET http://{address}/first\nHTTP 200\n[Asserts]\n{}status == 201\n",
+        "# comment\n".repeat(60)
+    );
+    let assertion = source.lines().count() - 1;
+    fs::write(folder.join("nested/list.hurl"), source).unwrap();
     for (file, path, status) in [
-        ("api/nested/list.hurl", "first", 201),
         ("api/list.hurl", "second", 200),
         ("outside.hurl", "outside", 200),
     ] {
@@ -2325,24 +3008,47 @@ fn run_hovered_folder_and_inspect_all_files(cx: &mut TestAppContext) {
     settings.save(dir.path()).unwrap();
     let (handle, ui) = mount(dir.path(), cx);
     let http = std::thread::spawn(move || {
-        for path in ["/first", "/second"] {
+        for path in ["/create", "/first", "/second"] {
             let request = server
                 .recv_timeout(std::time::Duration::from_secs(5))
                 .unwrap()
                 .expect("no request");
             assert_eq!(request.url(), path);
             request
-                .respond(tiny_http::Response::from_string(format!(
-                    r#"{{"path":"{path}"}}"#
-                )))
+                .respond(
+                    tiny_http::Response::from_string(format!(r#"{{"path":"{path}"}}"#))
+                        .with_header(tiny_http::Header::from_bytes("X-Path", path).unwrap()),
+                )
                 .unwrap();
         }
     });
     cx.update_window(handle.into(), |_, w, cx| {
         w.render_frame(cx);
         w.hover(("file", 1usize), cx);
+        w.click(("hover-name", 1usize), cx);
+        w.render_frame(cx);
+        assert_eq!(
+            w.find(("folder-file", 0usize)).label(),
+            Some("nested/list.hurl: Ready")
+        );
+        assert_eq!(
+            w.find(("folder-file", 1usize)).label(),
+            Some("list.hurl: Ready")
+        );
+        assert_eq!(
+            w.find(("folder-method", 1usize)).label().unwrap(),
+            format!("POST http://{address}/create")
+        );
+        assert_eq!(
+            w.find(("folder-method", 2usize)).label().unwrap(),
+            format!("GET http://{address}/first")
+        );
+        w.click(("folder-method", 1usize), cx);
+        assert!(!ui.read(cx).has_runs());
+        w.hover(("file", 1usize), cx);
         w.click(("runner", 1usize), cx);
         w.render_frame(cx);
+        assert_eq!(ui.read(cx).tabs.len(), 1);
         assert_eq!(
             w.find(("folder-file", 0usize)).label(),
             Some("nested/list.hurl: Running")
@@ -2369,6 +3075,16 @@ fn run_hovered_folder_and_inspect_all_files(cx: &mut TestAppContext) {
             Some("list.hurl: Passed")
         );
         assert_eq!(w.find(("response", 1usize)).selected(), Some(true));
+        w.click(("response", 6usize), cx);
+        let trace = ui.read(cx).tabs[0]
+            .results
+            .output
+            .as_ref()
+            .unwrap()
+            .read(cx)
+            .value();
+        assert!(trace.contains("error:") && !trace.contains('\x1b'));
+        w.click(("response", 1usize), cx);
         assert!(w.find(("json-node", 1usize)).visible());
         w.click(("response", 4usize), cx);
         assert!(
@@ -2381,9 +3097,85 @@ fn run_hovered_folder_and_inspect_all_files(cx: &mut TestAppContext) {
                 .value()
                 .contains("FAIL")
         );
+        assert!(w.try_find("next-call").is_none());
+        w.click(("folder-method", 1usize), cx);
+        assert_eq!(w.find(("response", 4usize)).selected(), Some(true));
+        for (pane, expected) in [
+            (2usize, "/create"),
+            (3, "X-Path: /create"),
+            (4, "Request #1"),
+        ] {
+            w.click(("response", pane), cx);
+            let text = ui.read(cx).tabs[0]
+                .results
+                .output
+                .as_ref()
+                .unwrap()
+                .read(cx)
+                .value();
+            assert!(text.contains(expected) && !text.contains("FAIL"), "{text}");
+        }
+        w.click(("folder-method", 2usize), cx);
+        assert_eq!(w.find(("response", 4usize)).selected(), Some(true));
+        let text = ui.read(cx).tabs[0]
+            .results
+            .output
+            .as_ref()
+            .unwrap()
+            .read(cx)
+            .value();
+        assert!(
+            text.contains("Request #2") && text.contains("FAIL") && !text.contains("Request #1")
+        );
+        let line = *ui.read(cx).tabs[0].results.test_lines.last().unwrap();
+        w.hover(("test-row", line), cx);
+        w.click(("go-to-assert", line), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.simulate_next_frame(cx);
+        w.render_frame(cx);
+        w.simulate_next_frame(cx);
+        w.render_frame(cx);
+        let workspace = ui.read(cx);
+        assert_eq!(workspace.active, 1);
+        let tab = &workspace.tabs[1];
+        let super::Document::File(code) = &tab.document else {
+            panic!("expected a raw file")
+        };
+        let editor = code.read(cx);
+        assert_eq!(editor.cursor_position().line as usize, assertion);
+        assert!(
+            editor
+                .input_bounds()
+                .contains(&editor.row_bounds(assertion).unwrap().center())
+        );
+        let form = tab.form().unwrap();
+        assert_eq!((form.entry.index, form.section), (2, 8));
+        assert_eq!(form.marked, Some(form.asserts[0].query.entity_id()));
+        assert!(tab.assist.as_ref().unwrap().linked);
+        w.click(("tab", 0usize), cx);
+        assert_eq!(w.find(("folder-method", 2usize)).selected(), Some(true));
+        assert_eq!(w.find(("response", 4usize)).selected(), Some(true));
         w.click(("folder-file", 1usize), cx);
-        assert!(w.find(("json-node", 1usize)).visible());
+        assert_eq!(w.find(("response", 4usize)).selected(), Some(true));
         w.click(("response", 5usize), cx);
+        for (row, path) in [(1usize, "/create"), (2, "/first"), (4, "/second")] {
+            w.click(("folder-method", row), cx);
+            assert_eq!(w.find(("response", 5usize)).selected(), Some(true));
+            assert!(
+                w.find(("exchange", 0usize))
+                    .label()
+                    .unwrap()
+                    .ends_with(path)
+            );
+        }
+        w.click(("file", 0usize), cx);
+        w.click(("file", 1usize), cx);
+        w.render_frame(cx);
+        assert_eq!(ui.read(cx).active, 0);
+        assert_eq!(ui.read(cx).tabs[0].results.selected, 1);
         assert!(w.find(("exchange", 0usize)).visible());
         for (i, path) in [(0usize, "/first"), (1, "/second")] {
             w.click(("folder-file", i), cx);
@@ -2395,6 +3187,7 @@ fn run_hovered_folder_and_inspect_all_files(cx: &mut TestAppContext) {
             );
         }
         w.click("run", cx);
+        assert!(ui.read(cx).tabs[0].results.pane == crate::results::Pane::PrettyBody);
         w.click("stop", cx);
     })
     .unwrap();
@@ -2538,6 +3331,238 @@ fn incomplete_or_invalid_bodies_keep_their_source(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn assisted_file_links_failed_test_to_source_without_opening_a_tab(cx: &mut TestAppContext) {
+    use gpui_kit::Focusable;
+    if hurlui_core::runner::locate("hurl", "").is_none() {
+        eprintln!("hurl not found: skipping HTTP test");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("failure.hurl");
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let source = format!(
+        "GET http://{}/\n[Query]\nx: 1\nHTTP 200\n[Asserts]\n{}body contains \"missing\"\n",
+        server.server_addr(),
+        "# comment\n".repeat(60)
+    );
+    let assertion = source.lines().count() - 1;
+    fs::write(&file, &source).unwrap();
+    let mut settings = Settings::default();
+    settings
+        .collections
+        .push(dir.path().to_str().unwrap().into());
+    settings.save(dir.path()).unwrap();
+    let (handle, ui) = mount(dir.path(), cx);
+    cx.update_window(handle.into(), |_, w, cx| w.click(("file", 1usize), cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let super::Document::File(code) = &ui.read(cx).tabs[0].document else {
+            panic!()
+        };
+        let code = code.clone();
+        let row = code.read(cx).row_bounds(0).unwrap();
+        w.click_at(
+            "raw-editor",
+            row.center() - w.find("raw-editor").bounds().origin,
+            cx,
+        );
+        w.render_frame(cx);
+        assert!(w.find("assist-panel").visible());
+        w.click("run", cx);
+    })
+    .unwrap();
+    let http = std::thread::spawn(move || {
+        server
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap()
+            .respond(tiny_http::Response::from_string("ok"))
+            .unwrap();
+    });
+    cx.run_until_parked();
+    http.join().unwrap();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click(("response", 4usize), cx);
+        w.render_frame(cx);
+        let line = *ui.read(cx).tabs[0].results.test_lines.last().unwrap();
+        w.hover(("test-row", line), cx);
+        w.render_frame(cx);
+        w.click(("go-to-assert", line), cx);
+        w.simulate_next_frame(cx);
+        w.render_frame(cx);
+        w.simulate_next_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let workspace = ui.read(cx);
+        assert_eq!(workspace.tabs.len(), 1);
+        let tab = &workspace.tabs[workspace.active];
+        let super::Document::File(code) = &tab.document else {
+            panic!()
+        };
+        let editor = code.read(cx);
+        assert!(editor.focus_handle(cx).is_focused(w));
+        assert_eq!(editor.cursor_position().line as usize, assertion);
+        let row = editor.row_bounds(assertion);
+        assert!(
+            row.is_some_and(|r| editor.input_bounds().contains(&r.center())),
+            "assertion bounds: {row:?}, visible: {:?}",
+            editor.visible_row_range()
+        );
+        let assist = tab.assist.as_ref().unwrap();
+        assert_eq!((assist.line, assist.form.section), (assertion, 8));
+        assert_eq!(
+            tab.results.linked_test,
+            Some((
+                *tab.results.test_lines.last().unwrap(),
+                crate::results::AssertionTarget::Source(assertion)
+            ))
+        );
+        assert!(w.find("assist-panel").visible());
+        assert_eq!(w.find(("response", 4usize)).selected(), Some(true));
+    })
+    .unwrap();
+    assert_eq!(fs::read_to_string(file).unwrap(), source);
+}
+
+#[gpui_kit::test]
+fn failed_request_shows_console_tail_and_links_tests_to_assertions(cx: &mut TestAppContext) {
+    use gpui_kit::Focusable;
+    if hurlui_core::runner::locate("hurl", "").is_none() {
+        eprintln!("hurl not found: skipping HTTP test");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("failure.hurl");
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let source = format!(
+        "GET http://{}/\nHTTP 200\n[Asserts]\n# comment\n{}body contains \"missing\"\n",
+        server.server_addr(),
+        "status == 200\n".repeat(12)
+    );
+    fs::write(&file, &source).unwrap();
+    let mut settings = Settings::default();
+    settings
+        .collections
+        .push(dir.path().to_str().unwrap().into());
+    settings.show_requests = true;
+    settings.save(dir.path()).unwrap();
+    let (handle, ui) = mount(dir.path(), cx);
+    cx.update_window(handle.into(), |_, w, cx| w.click(("file", 2usize), cx))
+        .unwrap();
+    cx.run_until_parked();
+    let http = std::thread::spawn(move || {
+        let request = server
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let mut response = tiny_http::Response::from_string("ok");
+        for i in 0..55 {
+            response
+                .add_header(tiny_http::Header::from_bytes(format!("X-Test-{i}"), "ok").unwrap());
+        }
+        request.respond(response).unwrap();
+    });
+    cx.update_window(handle.into(), |_, w, cx| w.click("run", cx))
+        .unwrap();
+    cx.run_until_parked();
+    http.join().unwrap();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let results = &ui.read(cx).tabs[0].results;
+        assert_eq!(w.find(("response", 6usize)).selected(), Some(true));
+        assert!(
+            results.reports[&0]["stderr"]
+                .as_str()
+                .unwrap()
+                .contains("\x1b[1;31m")
+        );
+        let console = results.output.as_ref().unwrap().read(cx);
+        assert!(console.focus_handle(cx).is_focused(w));
+        let text = console.value();
+        assert!(text.contains("error:") && !text.contains('\x1b'));
+        let visible = console.visible_row_range().unwrap();
+        assert!(
+            visible.start > 0 && visible.contains(&(text.lines().count() - 1)),
+            "{visible:?} of {}",
+            text.lines().count()
+        );
+        w.click(("response", 4usize), cx);
+        w.render_frame(cx);
+        let results = &ui.read(cx).tabs[0].results;
+        let line = *results.test_lines.last().unwrap();
+        w.hover(("test-row", line), cx);
+        w.render_frame(cx);
+        let arrow = w.find(("go-to-assert", line));
+        assert!(arrow.visible());
+        let two_digit_center = arrow.bounds().center().x;
+        w.click(("go-to-assert", line), cx);
+        w.render_frame(cx);
+        let tab = &ui.read(cx).tabs[0];
+        assert_eq!(
+            tab.results.linked_test,
+            Some((
+                line,
+                crate::results::AssertionTarget::Field(hurlui_core::hurlfile::Part::Asserts, 12)
+            ))
+        );
+        assert_eq!(w.find(("section", 8usize)).selected(), Some(true));
+        let form = tab.form().unwrap();
+        assert!(
+            form.scroll
+                .bounds()
+                .contains(&w.find(("assert-query", 12usize)).bounds().center())
+        );
+        assert!(
+            form.asserts[12]
+                .query
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(w)
+        );
+        w.hover(("test-row", 1usize), cx);
+        w.render_frame(cx);
+        // A single digit sits farther right than the center of a two-digit number.
+        assert!(w.find(("go-to-assert", 1usize)).bounds().center().x > two_digit_center);
+        w.click(("go-to-assert", 1usize), cx);
+        assert!(
+            ui.read(cx).tabs[0]
+                .form()
+                .unwrap()
+                .version
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(w)
+        );
+        ui.update(cx, |ui, cx| {
+            ui.settings.prefs.layout = "vertical".into();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.hover(("test-row", 2usize), cx);
+        w.click(("go-to-assert", 2usize), cx);
+        assert!(
+            ui.read(cx).tabs[0]
+                .form()
+                .unwrap()
+                .status
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(w)
+        );
+        assert!(ui.read(cx).tabs[0].results.linked_test.is_some());
+        assert_eq!(w.find(("response", 4usize)).selected(), Some(true));
+    })
+    .unwrap();
+    assert_eq!(fs::read_to_string(file).unwrap(), source);
+}
+
+#[gpui_kit::test]
 fn send_with_environment_and_inspect_response(cx: &mut TestAppContext) {
     if hurlui_core::runner::locate("hurl", "").is_none() {
         eprintln!("hurl not found: skipping HTTP test");
@@ -2559,9 +3584,7 @@ fn send_with_environment_and_inspect_response(cx: &mut TestAppContext) {
     .unwrap();
     let mut settings = Settings::default();
     settings.collections.push(root.clone());
-    settings
-        .expanded
-        .insert(file.to_str().unwrap().into(), true);
+    settings.show_requests = true;
     settings.save(dir.path()).unwrap();
     let (handle, ui) = mount(dir.path(), cx);
     cx.update_window(handle.into(), |_, w, cx| {

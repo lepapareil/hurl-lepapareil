@@ -7,11 +7,11 @@ mod tests;
 mod view;
 
 use crate::editor::{self, Dirty, Document, Field, Form, Pair};
-use crate::model::{self, Row, Settings, Target, basename};
+use crate::model::{self, FileFilter, Row, Settings, Target, basename};
 use crate::results::Results;
 use edits::{Key, Version};
 use gpui_kit::component::input::InputEvent;
-use gpui_kit::component::{Theme, ThemeMode};
+use gpui_kit::component::{Theme, ThemeMode, WindowExt};
 use gpui_kit::{
     App, AppContext, ClipboardItem, Context, FocusHandle, PathPromptOptions, Pixels, Point,
     PromptLevel, ScrollHandle, ScrollStrategy, Task, UniformListScrollHandle, Window, actions, rgb,
@@ -23,7 +23,6 @@ use serde_json::json;
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::Arc;
 
 actions!(
@@ -52,8 +51,8 @@ struct Tab {
     title: String,
     document: Document,
     assist: Option<Box<assist::Assist>>,
-    assist_enabled: bool,
-    request_lines: OnceCell<Rc<[usize]>>,
+    file_index: OnceCell<editor::FileIndex>,
+    line_width: OnceCell<Pixels>,
     original: String,
     dirty: Dirty,
     staged: Vec<Version>,
@@ -68,6 +67,16 @@ struct Tab {
 }
 
 impl Tab {
+    fn preview_folder(&mut self, folder: &Collection, filter: &FileFilter) {
+        if matches!(self.document, Document::Runner)
+            && self.running.is_none()
+            && self.results.reports.is_empty()
+        {
+            self.results = Results::default();
+            self.results.prepare_folder(folder, &self.path, filter);
+        }
+    }
+
     fn check_draft(
         &mut self,
         syntax: Arc<runner::Hurlfmt>,
@@ -77,7 +86,8 @@ impl Tab {
         let Document::File(editor) = &self.document else {
             return;
         };
-        self.request_lines.take();
+        self.file_index.take();
+        self.line_width.take();
         self.syntax_message = None;
         let editor = editor.clone();
         let delay = cx
@@ -149,6 +159,7 @@ struct Running {
 enum OpenAction {
     View(Option<usize>),
     Expand(usize),
+    Assertion(assist::TestTarget),
     Run,
 }
 
@@ -161,10 +172,15 @@ pub struct Workspace {
     scans: HashMap<String, usize>,
     rows: Vec<Row>,
     tree_scroll: UniformListScrollHandle,
+    logo_hovered: bool,
     folder_press: Option<(String, Task<()>)>,
     folder_menu: Option<(Row, Point<Pixels>)>,
+    help_delay: Option<Task<()>>,
+    file_help: Option<view::FileHelp>,
     selected: Option<Row>,
     search: Field,
+    regex_mode: bool,
+    file_filter: FileFilter,
     source_search: search::Search,
     option_search: Field,
     tabs: Vec<Tab>,
@@ -210,12 +226,9 @@ impl Workspace {
             }
         })
         .detach();
-        let search = editor::field("", "Filter files and requests", window, cx);
+        let search = editor::field("", settings.filter_hint(), window, cx);
         cx.subscribe_in(&search, window, |ui, _, event, w, cx| match event {
-            InputEvent::Change => {
-                ui.refresh_rows(cx);
-                ui.tree_scroll.scroll_to_item(0, ScrollStrategy::Top);
-            }
+            InputEvent::Change => ui.filter_changed(cx),
             InputEvent::PressEnter { .. } => {
                 if let Some(row) = ui
                     .rows
@@ -256,9 +269,14 @@ impl Workspace {
             rows: vec![],
             tree_scroll: UniformListScrollHandle::new(),
             folder_press: None,
+            logo_hovered: false,
             folder_menu: None,
+            help_delay: None,
+            file_help: None,
             selected: None,
             search,
+            regex_mode: false,
+            file_filter: FileFilter::All,
             source_search: search::Search::new(window, cx),
             option_search,
             tabs: vec![],
@@ -373,8 +391,24 @@ impl Workspace {
         }
     }
 
+    fn filter_changed(&mut self, cx: &mut Context<Self>) {
+        self.refresh_rows(cx);
+        self.tree_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        for tab in &mut self.tabs {
+            if let Some(folder) = self.folders.get(&tab.root) {
+                tab.preview_folder(folder, &self.file_filter);
+            }
+        }
+    }
+
     fn refresh_rows(&mut self, cx: &mut Context<Self>) {
-        let rows = model::rows(&self.settings, &self.folders, &self.search.read(cx).value());
+        let (rows, filter) = model::rows(
+            &self.settings,
+            &self.folders,
+            &self.search.read(cx).value(),
+            self.regex_mode,
+        );
+        self.file_filter = filter;
         // A newly created file only appears once its asynchronous scan has finished.
         if let Some(selected) = &self.selected
             && selected.target == Target::File
@@ -542,6 +576,11 @@ impl Workspace {
                     }
                 }
                 ui.refresh_rows(cx);
+                if let Some(folder) = ui.folders.get(&path) {
+                    for tab in ui.tabs.iter_mut().filter(|t| t.root == path) {
+                        tab.preview_folder(folder, &ui.file_filter);
+                    }
+                }
                 if ui.selected.is_none()
                     && ui.prompt.is_none()
                     && ui.tabs.get(ui.active).is_some_and(|t| t.root == path)
@@ -639,6 +678,7 @@ impl Workspace {
                             }
                             _ => continue,
                         }
+                        tab.results.linked_test = None;
                         tab.original.clone_from(&raw);
                         tab.warning = None;
                     }
@@ -653,19 +693,20 @@ impl Workspace {
         self.opening = None;
         self.selected = Some(row.clone());
         self.prompt = None;
-        if row.target != Target::Folder {
+        if row.target == Target::Folder {
+            self.open_runner(&row, window, cx);
+            if let Some(folder) = self.folders.get(&row.root) {
+                self.tabs[self.active].preview_folder(folder, &self.file_filter);
+            }
+        } else {
             self.open_file(row, OpenAction::View(None), window, cx);
         }
         cx.notify();
     }
 
     fn toggle_node(&mut self, row: &Row, cx: &mut Context<Self>) {
-        let expanded = self
-            .settings
-            .expanded
-            .entry(row.path.clone())
-            .or_insert(row.depth == 0);
-        *expanded = !*expanded;
+        let expanded = row.expanded(&self.settings);
+        self.settings.expanded.insert(row.path.clone(), !expanded);
         self.persist();
         self.refresh_rows(cx);
     }
@@ -689,8 +730,8 @@ impl Workspace {
             title,
             document: doc,
             assist: None,
-            assist_enabled: true,
-            request_lines: OnceCell::new(),
+            file_index: OnceCell::new(),
+            line_width: OnceCell::new(),
             original,
             dirty,
             staged: Vec::new(),
@@ -773,6 +814,13 @@ impl Workspace {
                 }
                 self.sync_selection();
             }
+            OpenAction::Assertion(target) => {
+                if let Err(error) = self.tabs[self.active].focus_assertion(target, None, window, cx)
+                {
+                    self.error = Some(error);
+                }
+                self.sync_selection();
+            }
             OpenAction::Run => {
                 if self.tabs[self.active].running.is_none()
                     && let Err(error) = self.run(window, cx)
@@ -812,6 +860,20 @@ impl Workspace {
         Ok(())
     }
 
+    fn open_runner(&mut self, row: &Row, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_pending(self.active, window, cx);
+        let title = format!("{} runner", row.path);
+        if !self.activate(&title) {
+            self.push(
+                row,
+                title,
+                Document::Runner,
+                String::new(),
+                Dirty::default(),
+            );
+        }
+    }
+
     fn run_from_tree(
         &mut self,
         row: &Row,
@@ -824,16 +886,7 @@ impl Workspace {
         if row.target != Target::Folder {
             self.open_file(row.clone(), OpenAction::Run, window, cx);
         } else {
-            let title = format!("{} runner", row.path);
-            if !self.activate(&title) {
-                self.push(
-                    row,
-                    title,
-                    Document::Runner,
-                    String::new(),
-                    Dirty::default(),
-                );
-            }
+            self.open_runner(row, window, cx);
             if self.tabs[self.active].running.is_none() {
                 self.run_with_mode(mode, window, cx)?;
             }
@@ -1190,7 +1243,6 @@ impl Workspace {
         }
         tab.dirty.set(false);
         tab.save_error = None;
-        tab.message = format!("Autosaved {}", basename(&tab.title));
         if let Some(before) = before {
             let (path, source) = (tab.path.clone(), tab.original.clone());
             for (other, sibling) in self.tabs.iter_mut().enumerate() {
@@ -1313,10 +1365,15 @@ impl Workspace {
         }
         let active = &self.tabs[self.active];
         let folder_run = matches!(active.document, Document::Runner);
+        if folder_run && let FileFilter::Invalid(error) = &self.file_filter {
+            return Err(format!("Invalid filter: {error}"));
+        }
         let relevant = |tab: &Tab| match &tab.document {
             Document::File(_) | Document::Entry(_) => {
                 tab.path == active.path
-                    || (folder_run && Path::new(&tab.path).starts_with(&active.path))
+                    || (folder_run
+                        && Path::new(&tab.path).starts_with(&active.path)
+                        && self.file_filter.includes(&active.root, &tab.path))
             }
             Document::Options(_) => {
                 Path::new(&active.path).starts_with(&tab.path)
@@ -1345,9 +1402,10 @@ impl Workspace {
             .ok_or("Open a request or file first")?;
         let folder = self.folders.get(&tab.root).ok_or("Folder unavailable")?;
         let mut paths = Vec::new();
+        let mut results = Results::default();
         let index = match &tab.document {
             Document::Runner => {
-                model::files(&folder.children, Path::new(&tab.path), &mut paths);
+                paths = results.prepare_folder(folder, &tab.path, &self.file_filter);
                 None
             }
             Document::File(_) => {
@@ -1364,6 +1422,9 @@ impl Workspace {
             _ => return Err("Select a request or file".into()),
         };
         if paths.is_empty() {
+            if matches!(self.file_filter, FileFilter::Matching(_)) {
+                return Err("No Hurl files match the filter in this folder".into());
+            }
             return Err("No Hurl files to run".into());
         }
         if !matches!(tab.document, Document::Runner)
@@ -1381,19 +1442,7 @@ impl Workspace {
             .map(|path| self.settings.request(folder, path, index))
             .enumerate()
             .collect();
-        tab.results = Results::default();
-        if matches!(tab.document, Document::Runner) {
-            tab.results.files = paths
-                .iter()
-                .map(|path| {
-                    let path = Path::new(path);
-                    path.strip_prefix(&tab.path)
-                        .unwrap_or(path)
-                        .display()
-                        .to_string()
-                })
-                .collect();
-        }
+        tab.results = results;
         tab.running = Some(Running {
             active: HashMap::new(),
             queue,
@@ -1488,6 +1537,14 @@ impl Workspace {
                 tab.message = crate::results::summary(&report);
                 tab.results.duration_ms = run.started.elapsed().as_millis() as u64;
                 tab.results.insert(slot, report, window, cx);
+                if index == ui.active
+                    && matches!(tab.document, Document::Entry(_))
+                    && tab.results.pane == crate::results::Pane::Console
+                    && !window.has_active_dialog(cx)
+                    && let Some(console) = &tab.results.output
+                {
+                    console.update(cx, |state, cx| state.focus(window, cx));
+                }
                 ui.next(index, window, cx);
                 for tab in &ui.tabs {
                     if tab.path == completed.file && tab.dirty.get() && tab.save_error.is_some() {

@@ -4,7 +4,7 @@ use gpui_kit::component::input::{
     InputHighlighter, Rope, RopeExt,
 };
 use gpui_kit::{App, Context, HighlightStyle, SharedString, Task, WeakEntity, Window};
-use hurlui_core::hurlfile::{PREDICATES, comment_start_quoted, tokens};
+use hurlui_core::hurlfile::{self, PREDICATES, Part, SourceSpan, comment_start_quoted, tokens};
 use hurlui_core::options;
 use lsp_types::{
     CompletionContext, CompletionItem, CompletionResponse, CompletionTextEdit, TextEdit,
@@ -178,20 +178,8 @@ impl InputHighlighter for Syntax {
         self.0 = text.clone();
     }
 
-    fn fold_ranges(&self, text: &Rope) -> Vec<FoldRange> {
-        folds(text, 0..text.lines_len())
-    }
-
-    fn fold_ranges_for_edit(&self, range: Range<usize>, text: &Rope) -> Vec<FoldRange> {
-        let mut start = text.offset_to_point(range.start).row;
-        let mut end = text.offset_to_point(range.end).row + 1;
-        while start > 0 && text.line_len(start - 1) > 0 {
-            start -= 1;
-        }
-        while end < text.lines_len() && text.line_len(end) > 0 {
-            end += 1;
-        }
-        folds(text, start..end)
+    fn fold_ranges(&self, _: &Rope) -> Vec<FoldRange> {
+        Vec::new()
     }
 
     fn styles(
@@ -227,32 +215,249 @@ impl InputHighlighter for Syntax {
     }
 }
 
-fn folds(text: &Rope, rows: Range<usize>) -> Vec<FoldRange> {
-    let mut ranges = Vec::new();
-    let mut section = None;
-    let end = rows.end;
-    for row in rows {
+pub struct FileIndex {
+    pub methods: Rc<[usize]>,
+    spans: Vec<SourceSpan>,
+}
+
+pub struct Help {
+    pub title: String,
+    pub description: String,
+    pub example: String,
+}
+
+impl FileIndex {
+    pub fn new(source: &str) -> Self {
+        let (_, spans) = hurlfile::parse_located(source);
+        let methods = spans
+            .iter()
+            .filter(|span| span.part == Part::Request)
+            .map(|span| span.lines.start)
+            .collect();
+        Self { methods, spans }
+    }
+
+    pub fn help(&self, text: &Rope, row: usize, offset: usize) -> Option<Help> {
+        let span = self.spans.iter().find(|span| span.lines.contains(&row))?;
         let line = text.slice_line(row).to_string();
-        let first = line.split_whitespace().next().unwrap_or_default();
-        let header = SECTIONS.contains(&first);
-        if first.is_empty() || header || boundary(first) {
-            if let Some(start) = section.take()
-                && row > start + 1
-            {
-                // GPUI keeps both boundary lines visible.
-                ranges.push(FoldRange::new(start, row));
+        let code = &line[..comment_start_quoted(&line).unwrap_or(line.len())];
+        let column = offset.checked_sub(text.line_start_offset(row))?;
+        let words = tokens(code);
+        let index = words
+            .iter()
+            .position(|&(start, end)| (start..=end).contains(&column))?;
+        let (start, end) = words[index];
+        let word = &code[start..end];
+        let (start, end) = words[0];
+        let key = code[start..end].trim_end_matches(':');
+        let (title, description, example) = match span.part {
+            Part::Docs => return None,
+            Part::Request if index == 0 => (
+                "HTTP method",
+                "The verb tells the server what to do. Use GET to read, POST to submit, PUT or PATCH to update, and DELETE to remove a resource.",
+                "GET https://example.org/users",
+            ),
+            Part::Request => (
+                "Request URL",
+                "The address to call. Use double braces to insert a variable.",
+                "GET {{baseUrl}}/users",
+            ),
+            Part::Headers => (
+                "Request header",
+                "Send a name and value with the request, separated by a colon.",
+                "Accept: application/json",
+            ),
+            Part::ResponseHeaders => (
+                "Expected header",
+                "Check a response header against the expected value.",
+                "Content-Type: application/json",
+            ),
+            Part::Response if index == 0 => (
+                "HTTP response",
+                "Start the expected response. Use HTTP for any version or specify HTTP/1.1, HTTP/2 or HTTP/3.",
+                "HTTP 200",
+            ),
+            Part::Response => (
+                "Expected status",
+                "Check the HTTP status code. Use a number such as 200 (OK), 201 (Created), 204 (No Content) or 404 (Not Found). Use * for any status.",
+                "HTTP 201",
+            ),
+            Part::Options if span.row.is_some() => {
+                let option = options::find(key).filter(|option| option.section)?;
+                return Some(Help {
+                    title: option.long.clone(),
+                    description: option
+                        .help
+                        .clone()
+                        .unwrap_or_else(|| option.description.clone()),
+                    example: format!("{}: {}", option.long, super::option_hint(key)),
+                });
             }
-            if header {
-                section = Some(row);
-            }
+            Part::Options => (
+                "Request options",
+                "Configure this request only. Each line contains an option name and its value.",
+                "max-time: 5s",
+            ),
+            Part::Query => (
+                "Query parameters",
+                "Add URL parameters as name and value pairs. Hurl handles URL encoding.",
+                "page: 2",
+            ),
+            Part::Cookies => (
+                "Request cookies",
+                "Send a named cookie with this request.",
+                "language: en",
+            ),
+            Part::Auth => (
+                "Basic authentication",
+                "Supply a username and password. Use variables to avoid writing secrets in the file.",
+                "{{user}}: {{password}}",
+            ),
+            Part::Form => (
+                "Form data",
+                "Send URL-encoded fields in the request body.",
+                "name: Alice",
+            ),
+            Part::Multipart => (
+                "Multipart form",
+                "Send text fields or files as separate parts of a form.",
+                "document: file,report.pdf;",
+            ),
+            Part::Body => (
+                "Request body",
+                "Send content such as JSON, XML, text or a file with this request.",
+                r#"{"name": "Alice"}"#,
+            ),
+            Part::ResponseBody => (
+                "Expected body",
+                "Compare the response body with the expected content. Use [Asserts] to check individual fields instead.",
+                r#"{"ok": true}"#,
+            ),
+            Part::Captures => (
+                "Capture",
+                "Save a value from the response for later requests. Refer to it with double braces, for example {{id}}.",
+                r#"id: jsonpath "$.id""#,
+            ),
+            Part::Asserts if span.row.is_none() => (
+                "Assertions",
+                "Each line checks a response value using a query, an operator and, when needed, an expected value.",
+                "status == 200",
+            ),
+            Part::Asserts => assertion_help(key, word),
+        };
+        Some(Help {
+            title: title.into(),
+            description: description.into(),
+            example: example.into(),
+        })
+    }
+}
+
+fn assertion_help(query: &str, word: &str) -> (&'static str, &'static str, &'static str) {
+    match word {
+        "==" => {
+            return (
+                "Equal to",
+                "The query result must equal the expected value. Numbers are unquoted; strings use double quotes.",
+                "status == 200",
+            );
         }
+        "!=" => {
+            return (
+                "Not equal to",
+                "The query result must differ from the expected value.",
+                "status != 404",
+            );
+        }
+        ">" | ">=" | "<" | "<=" => {
+            return (
+                "Comparison",
+                "Use > or < for a strict comparison, >= or <= to include the limit.",
+                "duration < 1000",
+            );
+        }
+        "not" => {
+            return (
+                "Negation",
+                "Reverse the following check.",
+                r#"body not contains "error""#,
+            );
+        }
+        "contains" => {
+            return (
+                "Contains",
+                "Check that the result contains the given text.",
+                r#"body contains "success""#,
+            );
+        }
+        "matches" => {
+            return (
+                "Regular expression",
+                "Test a string against a pattern delimited by slashes.",
+                r#"header "Content-Type" matches /json/"#,
+            );
+        }
+        "exists" => {
+            return (
+                "Exists",
+                "Check that the query found a value. No expected value is needed.",
+                r#"jsonpath "$.id" exists"#,
+            );
+        }
+        _ => {}
     }
-    if let Some(start) = section
-        && end > start + 1
-    {
-        ranges.push(FoldRange::new(start, end));
+    match query {
+        "status" => (
+            "HTTP status",
+            "Check the numeric response code (100-599). Examples: 200 OK, 201 Created, 204 No Content, 400 Bad Request, 401 Unauthorized, 404 Not Found, 500 Internal Server Error. Compare with ==, !=, <, <=, > or >=.",
+            "status == 200",
+        ),
+        "duration" => (
+            "Response time",
+            "Check how long the request took in milliseconds. Use an unquoted number.",
+            "duration < 500",
+        ),
+        "header" => (
+            "Response header",
+            "Select a header by name. Check its value as a string or test whether it exists.",
+            r#"header "Content-Type" contains "json""#,
+        ),
+        "cookie" => (
+            "Response cookie",
+            "Select a cookie by name from the response.",
+            r#"cookie "session" exists"#,
+        ),
+        "jsonpath" => (
+            "JSONPath",
+            "Select a value from a JSON response. Compare with a number, quoted text, true, false or null, or check its type.",
+            r#"jsonpath "$.id" isInteger"#,
+        ),
+        "xpath" => (
+            "XPath",
+            "Select nodes or values from an HTML or XML response.",
+            r#"xpath "//title" exists"#,
+        ),
+        "body" => (
+            "Response body",
+            "Check the response text. Use contains, startsWith, endsWith, matches or ==.",
+            r#"body contains "success""#,
+        ),
+        "url" => (
+            "Response URL",
+            "Check the effective URL after any redirects.",
+            r#"url startsWith "https://""#,
+        ),
+        "variable" => (
+            "Variable",
+            "Check the value of a variable by name.",
+            r#"variable "id" exists"#,
+        ),
+        _ => (
+            "Response assertion",
+            "Compare the query result with a number, quoted text, true, false or null. Type checks such as isString take no value.",
+            r#"jsonpath "$.name" isString"#,
+        ),
     }
-    ranges
 }
 
 struct Suggestions {

@@ -122,9 +122,9 @@ impl Workspace {
             let Some(folder) = self.folders.get(root) else {
                 continue;
             };
-            let mut paths = vec![];
-            model::files(&folder.children, Path::new(root), &mut paths);
-            files.extend(paths.into_iter().map(|path| (root.clone(), path)));
+            model::files(&folder.children, Path::new(root), &mut |path, _| {
+                files.push((root.clone(), path.to_owned()));
+            });
         }
         let unavailable = self
             .settings
@@ -200,9 +200,6 @@ impl Workspace {
         }
         let range = text.line_start_offset(line)..text.line_end_offset(line);
         editor.update(cx, |editor, cx| {
-            if editor.display_map().is_buffer_line_hidden(line) {
-                editor.unfold_all(cx);
-            }
             editor.focus(w, cx);
             editor.set_selected_range(range, cx);
         });

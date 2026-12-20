@@ -1,4 +1,6 @@
+mod console;
 mod hurl;
+pub use console::console;
 
 use gpui_kit::component::highlighter::{GrammarConfig, LanguageRegistry};
 use gpui_kit::component::input::{
@@ -29,7 +31,7 @@ pub fn register_xml() {
     );
 }
 
-pub use hurl::{METHODS, QUERIES, diagnose};
+pub use hurl::{FileIndex, Help, METHODS, QUERIES, diagnose};
 
 pub type Field = Entity<InputState>;
 pub type Code = Entity<EditorState>;
@@ -80,7 +82,7 @@ pub fn code(text: String, language: &str, window: &mut Window, cx: &mut App) -> 
             .language(language.to_owned())
             .default_value(text);
         if language == "hurl" {
-            state = state.folding(true);
+            state = state.folding(false);
             state.set_highlighter_factory(Rc::new(|_| Some(Box::<hurl::Syntax>::default())), cx);
         }
         state
@@ -174,6 +176,12 @@ pub struct Assertion {
 }
 
 impl Assertion {
+    pub fn empty(&self, cx: &App) -> bool {
+        self.query.read(cx).text().len() == 0
+            && self.predicate.read(cx).text().len() == 0
+            && self.value.read(cx).text().len() == 0
+    }
+
     pub fn new(
         assertion: &Assert,
         dirty: &Dirty,
@@ -286,6 +294,10 @@ pub struct Pair {
 }
 
 impl Pair {
+    pub fn empty(&self, cx: &App) -> bool {
+        self.name.read(cx).text().len() == 0 && self.value.read(cx).text().len() == 0
+    }
+
     pub fn for_section(
         section: usize,
         name: &str,
@@ -380,6 +392,7 @@ impl FormHints {
 }
 
 pub struct Form {
+    pub marked: Option<EntityId>,
     pub entry: Entry,
     pub hints: FormHints,
     pub method: Field,
@@ -392,6 +405,8 @@ pub struct Form {
     pub expected: Code,
     pub pairs: Vec<Vec<Pair>>,
     pub section: usize,
+    pub scroll: gpui_kit::ScrollHandle,
+    pub panel: gpui_kit::ScrollHandle,
 }
 
 impl Form {
@@ -438,7 +453,28 @@ impl Form {
             entry,
             hints,
             pairs,
+            marked: None,
             section: 0,
+            scroll: Default::default(),
+            panel: Default::default(),
+        }
+    }
+
+    pub fn ensure_empty_row(&mut self, dirty: &Dirty, w: &mut Window, cx: &mut Context<Workspace>) {
+        match self.section {
+            4 | 11 => {}
+            8 => {
+                if needs_row(&mut self.asserts, |row| row.empty(cx)) {
+                    self.asserts
+                        .push(Assertion::new(&Assert::default(), dirty, w, cx));
+                }
+            }
+            section => {
+                let rows = &mut self.pairs[section];
+                if (section != 3 || rows.is_empty()) && needs_row(rows, |row| row.empty(cx)) {
+                    rows.push(Pair::for_section(section, "", "", dirty, w, cx));
+                }
+            }
         }
     }
 
@@ -508,6 +544,17 @@ impl Form {
         entry.options = read(10)?;
         Ok(entry)
     }
+}
+
+// When the last edited row is cleared, keep its inputs (and focus) as the placeholder.
+fn needs_row<T>(rows: &mut Vec<T>, empty: impl Fn(&T) -> bool) -> bool {
+    if !rows.last().is_some_and(&empty) {
+        return true;
+    }
+    while rows.len() > 1 && empty(&rows[rows.len() - 2]) {
+        rows.pop();
+    }
+    false
 }
 
 pub enum Document {

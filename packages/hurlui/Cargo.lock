@@ -3471,6 +3471,7 @@ dependencies = [
  "image",
  "lsp-types",
  "markup5ever_rcdom",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",

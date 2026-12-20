@@ -1,10 +1,13 @@
-use super::{Dirty, Document, Form, Tab, Workspace, editor};
+use super::{Dirty, Document, Form, OpenAction, Row, Tab, Target, Workspace, basename, editor};
+use crate::results::AssertionTarget;
+use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::input::{InputHitArea, RopeExt};
 use gpui_kit::{
-    Context, Hsla, IntoElement, MouseButton, MouseUpEvent, PathBuilder, Pixels, Point,
-    ScrollHandle, SharedString, Styled, Window, canvas, fill, point, px,
+    AnyElement, App, Bounds, Context, IntoElement, MouseButton, MouseUpEvent, PathBuilder, Pixels,
+    Point, SharedString, Styled, Window, canvas, fill, point, px,
 };
 use hurlui_core::hurlfile::{self, Part, SourceSpan};
+use std::path::Path;
 
 const RADIUS: Pixels = px(7.);
 
@@ -33,15 +36,29 @@ fn rounded_outline(corners: &[Point<Pixels>]) -> PathBuilder {
 
 pub(super) struct Assist {
     pub form: Form,
+    pub linked: bool,
     pub source: SharedString,
     pub line: usize,
-    pub scroll: ScrollHandle,
-    pub panel: ScrollHandle,
     pub error: Option<String>,
     pub changed: Dirty,
 }
 
+pub(super) struct TestTarget {
+    entry: usize,
+    line: usize,
+    source: String,
+    first: bool,
+}
+
 impl Tab {
+    pub(super) fn clear_link(&mut self) {
+        self.results.linked_test = None;
+        if let Some(assist) = &mut self.assist {
+            assist.linked = false;
+            assist.form.marked = None;
+        }
+    }
+
     pub(super) fn form(&self) -> Option<&Form> {
         match &self.document {
             Document::Entry(form) => Some(form),
@@ -65,31 +82,322 @@ impl Tab {
     pub(super) fn form_dirty(&self) -> &Dirty {
         self.assist.as_ref().map_or(&self.dirty, |a| &a.changed)
     }
+
+    pub(super) fn focus_assertion(
+        &mut self,
+        target: TestTarget,
+        test: Option<usize>,
+        w: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Result<(), String> {
+        let stale = "The assertion changed. Run the request again.";
+        let TestTarget {
+            entry,
+            line,
+            source,
+            first,
+        } = target;
+        if self.dirty.get()
+            || self.original.lines().nth(line).map(str::trim) != Some(source.as_str())
+        {
+            return Err(stale.into());
+        }
+        let (entries, spans) = hurlfile::parse_located(&self.original);
+        let mut span = spans
+            .into_iter()
+            .find(|s| s.entry == entry && s.lines.contains(&line))
+            .ok_or(stale)?;
+        let column = match span.part {
+            Part::Asserts => 0,
+            // Hurl reports the version first and the optional status on the same source line.
+            Part::Response if first => 0,
+            Part::Response | Part::ResponseHeaders | Part::ResponseBody => source.len(),
+            _ => return Err(stale.into()),
+        };
+        if let Document::File(code) = &self.document {
+            if test.is_none() || self.assist.is_some() {
+                // Runner tests stay in their own tab. Link the source to its form instead.
+                let target = if test.is_none() {
+                    FieldTarget::Mark(column)
+                } else {
+                    FieldTarget::Section(false)
+                };
+                self.assist = Some(Assist::new(
+                    code.read(cx).value(),
+                    line,
+                    &entries,
+                    &span,
+                    target,
+                    w,
+                    cx,
+                ));
+            }
+            code.update(cx, |state, cx| {
+                let position = lsp_types::Position::new(line as u32, 0);
+                if test.is_none() {
+                    // Scrolling is clamped until the newly opened file has painted.
+                    let code = code.clone();
+                    w.on_next_frame(move |w, _| {
+                        w.on_next_frame(move |_, cx| {
+                            code.update(cx, |state, cx| {
+                                if state.cursor_position() == position
+                                    && state.selected_range().is_empty()
+                                {
+                                    state.set_selected_range(state.selected_range(), cx);
+                                }
+                            });
+                        });
+                    });
+                }
+                state.set_cursor_position(position, w, cx);
+            });
+            self.results.linked_test = test.map(|test| (test, AssertionTarget::Source(line)));
+            return Ok(());
+        }
+        let Document::Entry(form) = &mut self.document else {
+            return Err("Open the request to reveal the assertion".into());
+        };
+        if form.entry.index != entry {
+            return Err(stale.into());
+        }
+        // Blank editable rows are not serialized and have no source line.
+        let row = span.row.unwrap_or(0);
+        match span.part {
+            Part::Asserts => {
+                span.row = Some(
+                    form.asserts
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, a)| !a.empty(cx))
+                        .nth(row)
+                        .ok_or(stale)?
+                        .0,
+                );
+            }
+            Part::ResponseHeaders => {
+                span.row = Some(
+                    form.pairs[9]
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, a)| !a.empty(cx))
+                        .nth(row)
+                        .ok_or(stale)?
+                        .0,
+                );
+            }
+            Part::Response => span.row = Some(usize::from(!first)),
+            _ => {}
+        };
+        form.target(
+            &span,
+            &self.original,
+            line,
+            FieldTarget::Focus(column),
+            w,
+            cx,
+        );
+        self.results.linked_test = test.map(|test| {
+            (
+                test,
+                AssertionTarget::Field(span.part, span.row.unwrap_or(0)),
+            )
+        });
+        Ok(())
+    }
+
+    pub(super) fn test_outline(
+        &self,
+        vertical: bool,
+        cx: &Context<Workspace>,
+    ) -> Option<AnyElement> {
+        let (line, target) = self.results.linked_test?;
+        let output = self.results.output.clone()?;
+        let response = self.results.panel.clone();
+        let (part, row) = match target {
+            AssertionTarget::Field(part, row) => (part, row),
+            AssertionTarget::Source(source) => {
+                let Document::File(code) = &self.document else {
+                    return None;
+                };
+                let code = code.clone();
+                return Some(assertion_outline(
+                    output,
+                    response,
+                    line,
+                    if self.assist.is_some() && !vertical {
+                        LinkLayout::AcrossForm
+                    } else {
+                        LinkLayout::SideBySide
+                    },
+                    cx,
+                    move |cx| {
+                        let editor = code.read(cx);
+                        Some(
+                            editor
+                                .row_bounds(source)?
+                                .intersect(&editor.input_bounds())
+                                .inset(px(1.)),
+                        )
+                    },
+                ));
+            }
+        };
+        let form = self.form()?;
+        let panel = form.panel.clone();
+        let table = form.scroll.clone();
+        let status = if row == 0 {
+            form.version.clone()
+        } else {
+            form.status.clone()
+        };
+        let body = form.expected.clone();
+        Some(assertion_outline(
+            output,
+            response,
+            line,
+            if vertical {
+                LinkLayout::Stacked
+            } else {
+                LinkLayout::SideBySide
+            },
+            cx,
+            move |cx| {
+                let target = match part {
+                    Part::Response => status.read(cx).input_bounds(),
+                    Part::ResponseBody => body.read(cx).input_bounds(),
+                    _ => {
+                        let mut item = table.bounds_for_item(row + 1)?;
+                        item.origin += table.offset();
+                        item.intersect(&table.bounds())
+                    }
+                };
+                Some(target.intersect(&panel.bounds()).dilate(px(1.)))
+            },
+        ))
+    }
+}
+
+enum LinkLayout {
+    Stacked,
+    SideBySide,
+    AcrossForm,
+}
+
+fn assertion_outline(
+    output: editor::Code,
+    response: gpui_kit::ScrollHandle,
+    line: usize,
+    layout: LinkLayout,
+    cx: &Context<Workspace>,
+    target: impl Fn(&App) -> Option<Bounds<Pixels>> + 'static,
+) -> AnyElement {
+    let color = cx.theme().ring;
+    canvas(
+        |_, _, _| (),
+        move |_, _, w, cx| {
+            let output = output.read(cx);
+            let Some(test) = output.row_bounds(line) else {
+                return;
+            };
+            let Some(target) = target(cx) else { return };
+            let panel = response.bounds();
+            let test = test
+                .intersect(&output.input_bounds())
+                .intersect(&panel)
+                .inset(px(1.));
+            if test.size.height < px(3.) || target.size.height < px(3.) {
+                return;
+            }
+            w.paint_quad(fill(test, color.opacity(0.08)).corner_radii(RADIUS));
+            w.paint_quad(fill(target, color.opacity(0.08)).corner_radii(RADIUS));
+            let corners = if matches!(layout, LinkLayout::Stacked) {
+                // Route the link through the left margin, not across the editors.
+                let x = panel.left() + px(3.);
+                vec![
+                    target.origin,
+                    target.top_right(),
+                    target.bottom_right(),
+                    point(x + px(5.), target.bottom()),
+                    point(x + px(5.), test.top()),
+                    test.top_right(),
+                    test.bottom_right(),
+                    point(x, test.bottom()),
+                    point(x, target.bottom() - px(6.)),
+                    point(target.left(), target.bottom() - px(6.)),
+                ]
+            } else if matches!(layout, LinkLayout::AcrossForm) {
+                // The form sits between the source and the tests. Go around its top edge.
+                let left = target.right() + px(3.);
+                let right = panel.left();
+                let top = panel.top() + px(1.);
+                vec![
+                    target.origin,
+                    point(left, target.top()),
+                    point(left, top),
+                    point(right + px(3.), top),
+                    point(right + px(3.), test.top()),
+                    test.top_right(),
+                    test.bottom_right(),
+                    point(right - px(3.), test.bottom()),
+                    point(right - px(3.), top + px(6.)),
+                    point(left + px(6.), top + px(6.)),
+                    point(left + px(6.), target.bottom()),
+                    target.bottom_left(),
+                ]
+            } else {
+                let x = panel.left();
+                let bend = if target.top() < test.top() {
+                    px(3.)
+                } else {
+                    -px(3.)
+                };
+                vec![
+                    target.origin,
+                    point(x + bend, target.top()),
+                    point(x + bend, test.top()),
+                    test.top_right(),
+                    test.bottom_right(),
+                    point(x - bend, test.bottom()),
+                    point(x - bend, target.bottom()),
+                    target.bottom_left(),
+                ]
+            };
+            match rounded_outline(&corners).build() {
+                Ok(path) => w.paint_path(path, color),
+                Err(error) => eprintln!("Cannot draw assertion outline: {error}"),
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
 }
 
 impl Assist {
-    pub fn outline(&self, code: &editor::Code, color: Hsla) -> impl IntoElement {
+    pub fn outline(&self, code: &editor::Code, cx: &Context<Workspace>) -> AnyElement {
         let code = code.clone();
-        let panel = self.panel.clone();
+        let panel = self.form.panel.clone();
         let line = self.line;
+        let color = cx.theme().ring;
         canvas(
             |_, _, _| (),
             move |bounds, _, w, cx| {
                 let right = panel.bounds().inset(px(1.));
-                let mut corners =
-                    vec![right.top_right(), right.bottom_right(), right.bottom_left()];
                 let editor = code.read(cx);
-                if let Some(row) = editor
+                let row = editor
                     .row_bounds(line)
                     .map(|row| {
                         row.intersect(&editor.input_bounds())
                             .intersect(&bounds)
                             .inset(px(1.))
                     })
-                    .filter(|row| row.size.height > px(1.))
-                {
+                    .filter(|row| row.size.height > px(1.));
+                let mut corners =
+                    vec![right.top_right(), right.bottom_right(), right.bottom_left()];
+                if let Some(row) = row {
                     w.paint_quad(fill(row, color.opacity(0.08)).corner_radii(RADIUS));
                     let x = right.left();
+                    let join = row.top().min(right.bottom() - px(6.)).max(right.top());
                     if row.bottom() > right.bottom() {
                         corners.pop();
                         corners.push(point(x - px(4.), right.bottom()));
@@ -98,7 +406,6 @@ impl Assist {
                         corners.push(point(x, row.bottom()));
                     }
                     corners.extend([row.bottom_left(), row.origin]);
-                    let join = row.top().min(right.bottom() - px(6.)).max(right.top());
                     if row.top() > join {
                         corners.push(point(x - px(9.), row.top()));
                         corners.push(point(x - px(9.), join));
@@ -115,41 +422,64 @@ impl Assist {
         )
         .absolute()
         .inset_0()
+        .into_any_element()
     }
 
     pub(super) fn from_line(
         source: SharedString,
         line: usize,
-        column: Option<usize>,
+        target: FieldTarget,
         w: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Option<Box<Self>> {
         let (entries, spans) = hurlfile::parse_located(&source);
         let span = spans.iter().find(|s| s.lines.contains(&line))?;
-        let hints = editor::FormHints::from_entries(&entries, span.entry);
+        Some(Self::new(source, line, &entries, span, target, w, cx))
+    }
+
+    fn new(
+        source: SharedString,
+        line: usize,
+        entries: &[hurlfile::Entry],
+        span: &SourceSpan,
+        target: FieldTarget,
+        w: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Box<Self> {
+        let entry = span.entry;
+        let hints = editor::FormHints::from_entries(entries, entry);
         let changed = Dirty::default();
-        let form = Form::new(entries[span.entry - 1].clone(), hints, &changed, w, cx);
-        let mut assist = Self {
+        let mut form = Form::new(entries[entry - 1].clone(), hints, &changed, w, cx);
+        form.marked = form.target(span, &source, line, target, w, cx);
+        Box::new(Self {
             form,
+            linked: !matches!(target, FieldTarget::Section(false)),
             source,
             line,
             changed,
-            scroll: ScrollHandle::new(),
-            panel: ScrollHandle::new(),
             error: None,
-        };
-        assist.target(span, column, w, cx);
-        Some(Box::new(assist))
+        })
     }
+}
 
+#[derive(Clone, Copy)]
+pub(super) enum FieldTarget {
+    Section(bool),
+    Focus(usize),
+    Mark(usize),
+}
+
+impl Form {
     fn target(
         &mut self,
         span: &SourceSpan,
-        column: Option<usize>,
+        source: &str,
+        line: usize,
+        target: FieldTarget,
         w: &mut Window,
         cx: &mut Context<Workspace>,
-    ) {
-        let form = &mut self.form;
+    ) -> Option<gpui_kit::EntityId> {
+        let form = self;
         form.section = match span.part {
             Part::Request | Part::Query => 0,
             Part::Headers => 1,
@@ -165,16 +495,18 @@ impl Assist {
             Part::Docs => 11,
         };
         let row = span.row.unwrap_or(0);
-        self.scroll.scroll_to_item(row + 1);
+        form.scroll.scroll_to_item(row + 1);
         if span.part == Part::ResponseBody {
-            self.panel.scroll_to_bottom();
+            form.panel.scroll_to_bottom();
+        } else {
+            form.panel.set_offset(Default::default());
         }
-        let Some(column) = column else { return };
-        let raw = self
-            .source
-            .split('\n')
-            .nth(self.line)
-            .expect("located source line");
+        let column = match target {
+            FieldTarget::Section(_) => return None,
+            FieldTarget::Focus(column) | FieldTarget::Mark(column) => column,
+        };
+        let focus = matches!(target, FieldTarget::Focus(_));
+        let raw = source.split('\n').nth(line).expect("located source line");
         let column = column
             .saturating_sub(raw.len() - raw.trim_start_matches([' ', '\t', '\u{feff}']).len());
         let input = match span.part {
@@ -182,20 +514,21 @@ impl Assist {
             Part::Request => Some(&form.url),
             Part::Response if column < form.entry.version.len() => Some(&form.version),
             Part::Response => Some(&form.status),
-            Part::Asserts => form.asserts.get(row).and_then(|a| {
-                let assertion = &form.entry.asserts[row];
-                let end = assertion.query.len() + 1 + assertion.predicate.len();
-                if span.row.is_none()
-                    || (self.line == span.lines.start && column <= assertion.query.len())
-                {
+            Part::Asserts => {
+                let a = form.asserts.get(row)?;
+                let query = a.query.read(cx).text().len();
+                let end = query + 1 + a.predicate.read(cx).text().len();
+                if span.row.is_none() || (line == span.lines.start && column <= query) {
                     Some(&a.query)
-                } else if self.line == span.lines.start && column <= end {
+                } else if line == span.lines.start && column <= end {
                     Some(&a.predicate)
                 } else {
-                    a.value.update(cx, |state, cx| state.focus(w, cx));
-                    None
+                    if focus {
+                        a.value.update(cx, |state, cx| state.focus(w, cx));
+                    }
+                    return Some(a.value.entity_id());
                 }
-            }),
+            }
             Part::Body | Part::ResponseBody | Part::Docs => {
                 let code = match span.part {
                     Part::Body => &form.body,
@@ -205,7 +538,7 @@ impl Assist {
                 let mut line = if span.part == Part::Docs {
                     row
                 } else {
-                    self.line - span.lines.start
+                    line - span.lines.start
                 };
                 if span.part == Part::Body
                     && (form.entry.body.fenced
@@ -217,13 +550,15 @@ impl Assist {
                     let text = state.text();
                     let pos = text.line_start_offset(line.min(text.lines_len().saturating_sub(1)));
                     state.set_selected_range(pos..pos, cx);
-                    state.focus(w, cx);
+                    if focus {
+                        state.focus(w, cx);
+                    }
                 });
-                None
+                return Some(code.entity_id());
             }
             _ => form.pairs[form.section].get(row).map(|p| {
                 if span.row.is_some()
-                    && self.line == span.lines.start
+                    && line == span.lines.start
                     && column < p.name.read(cx).value().len()
                 {
                     &p.name
@@ -232,11 +567,15 @@ impl Assist {
                 }
             }),
         };
-        if let Some(input) = input {
+        let input = input?;
+        if focus {
             input.update(cx, |field, cx| field.focus(w, cx));
         }
+        Some(input.entity_id())
     }
+}
 
+impl Assist {
     fn sync(
         &mut self,
         code: &editor::Code,
@@ -251,7 +590,7 @@ impl Assist {
         if next == self.source.as_ref() {
             return Ok(());
         }
-        // Keep the editor's undo stack, folds and scroll position intact.
+        // Keep the editor's undo stack and scroll position intact.
         let (range, replacement) = super::edits::text_change(&self.source, &next);
         code.update(cx, |state, cx| {
             state.set_selected_range(range, cx);
@@ -259,11 +598,74 @@ impl Assist {
         });
         self.source = next.into();
         self.line = line;
+        self.form.marked = None;
         Ok(())
     }
 }
 
 impl Workspace {
+    pub(super) fn go_to_test(
+        &mut self,
+        index: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.save_tab(self.active, w, cx)?;
+        let tab = &mut self.tabs[self.active];
+        let results = &tab.results;
+        let report = &results.reports[&results.selected];
+        let (entry, position, check) = results
+            .entries()
+            .iter()
+            .flat_map(|entry| {
+                entry["asserts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .map(move |(i, check)| (entry, i, check))
+            })
+            .nth(index)
+            .ok_or("Test not found")?;
+        let entry = entry["index"].as_u64().ok_or("Missing request number")? as usize;
+        let line = check["line"]
+            .as_u64()
+            .and_then(|n| n.checked_sub(1))
+            .ok_or("Missing assertion line")? as usize;
+        let source = check["source"]
+            .as_str()
+            .ok_or("Missing assertion source")?
+            .to_owned();
+        let target = TestTarget {
+            entry,
+            line,
+            source,
+            first: position == 0,
+        };
+        if matches!(&tab.document, Document::File(_))
+            || matches!(&tab.document, Document::Entry(form) if form.entry.index == entry)
+        {
+            return tab.focus_assertion(target, Some(results.test_lines[index]), w, cx);
+        }
+        let path = report["file"].as_str().ok_or("Missing request file")?;
+        let row = Row {
+            root: tab.root.clone(),
+            path: path.into(),
+            target: if matches!(tab.document, Document::Runner) {
+                Target::File
+            } else {
+                Target::Entry(entry)
+            },
+            text: basename(path).into(),
+            method: None,
+            depth: Path::new(path).components().count() - Path::new(&tab.root).components().count()
+                + 1,
+        };
+        self.selected = Some(row.clone());
+        self.open_file(row, OpenAction::Assertion(target), w, cx);
+        Ok(())
+    }
+
     pub(super) fn assist_click(
         &mut self,
         event: &MouseUpEvent,
@@ -282,8 +684,7 @@ impl Workspace {
             return;
         };
         let state = code.read(cx);
-        if !tab.assist_enabled
-            || !state.selected_range().is_empty()
+        if !state.selected_range().is_empty()
             || tab.assist.as_ref().is_some_and(|a| a.error.is_some())
         {
             return;
@@ -302,12 +703,28 @@ impl Workspace {
         {
             return;
         }
-        // Clicking the linked line again leaves the caret in the raw editor.
-        if tab.assist.as_ref().is_some_and(|a| a.line == line) {
-            return;
-        }
+        tab.results.linked_test = None;
         let column = offset.saturating_sub(state.text().line_start_offset(line));
-        tab.assist = Assist::from_line(state.value(), line, Some(column), w, cx);
+        // Keep the raw caret on repeat clicks, but still follow the clicked field.
+        if let Some(assist) = &mut tab.assist
+            && assist.line == line
+            && let Some(span) = hurlfile::parse_located(&assist.source)
+                .1
+                .into_iter()
+                .find(|s| s.lines.contains(&line))
+        {
+            assist.linked = true;
+            assist.form.marked = assist.form.target(
+                &span,
+                &assist.source,
+                line,
+                FieldTarget::Mark(column),
+                w,
+                cx,
+            );
+        } else {
+            tab.assist = Assist::from_line(state.value(), line, FieldTarget::Focus(column), w, cx);
+        }
         cx.notify();
     }
 

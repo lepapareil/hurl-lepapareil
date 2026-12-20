@@ -8,6 +8,8 @@ use markup5ever_rcdom::{NodeData, RcDom, SerializableHandle};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt::Write;
+use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 use tree_sitter::{Node, Parser};
 
@@ -37,9 +39,30 @@ pub const PANES: [(Pane, &str); 7] = [
 ];
 const MAX_FOLDER_PAYLOAD: usize = 256 * 1024 * 1024;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssertionTarget {
+    Source(usize),
+    Field(hurlui_core::hurlfile::Part, usize),
+}
+
+pub struct FolderRow {
+    pub file: usize,
+    pub request: Option<FolderRequest>,
+}
+
+pub struct FolderRequest {
+    index: usize,
+    pub method: String,
+    pub label: String,
+    pub exchange: Option<(usize, usize)>,
+}
+
 #[derive(Default)]
 pub struct Results {
     pub files: Vec<String>,
+    pub folder_rows: Vec<FolderRow>,
+    pub folder_scroll: gpui_kit::UniformListScrollHandle,
+    pub selected_entry: Option<usize>,
     pub passed: usize,
     pub failed: usize,
     pub duration_ms: u64,
@@ -57,6 +80,9 @@ pub struct Results {
     pub language: &'static str,
     pub timeline: Timeline,
     pub timing_details: bool,
+    pub test_lines: Rc<[usize]>,
+    pub linked_test: Option<(usize, AssertionTarget)>,
+    pub panel: gpui_kit::ScrollHandle,
 }
 
 pub enum Preview {
@@ -65,7 +91,23 @@ pub enum Preview {
     Json(Entity<TreeState>),
 }
 
-pub const PHASES: [&str; 6] = ["DNS", "TCP", "TLS", "Setup", "Wait (TTFB)", "Transfer"];
+pub const PHASES: [(&str, &str); 6] = [
+    ("DNS", "Resolve the host name to an IP address."),
+    ("TCP", "Establish a TCP connection to the server or proxy."),
+    (
+        "TLS",
+        "Negotiate encryption and authenticate the server for HTTPS.",
+    ),
+    ("Setup", "Finish protocol setup before sending the request."),
+    (
+        "Wait (TTFB)",
+        "Send the request and wait for the first byte of the response.",
+    ),
+    (
+        "Transfer",
+        "Receive the rest of the response after the first byte.",
+    ),
+];
 
 #[derive(Default)]
 pub struct Timeline {
@@ -228,6 +270,92 @@ pub fn summary(report: &Value) -> String {
 }
 
 impl Results {
+    pub fn prepare_folder(
+        &mut self,
+        folder: &hurlui_core::collection::Collection,
+        root: &str,
+        filter: &crate::model::FileFilter,
+    ) -> Vec<String> {
+        let mut paths = Vec::new();
+        let root = Path::new(root);
+        crate::model::files(&folder.children, root, &mut |path, entries| {
+            if !filter.includes(&folder.path, path) {
+                return;
+            }
+            let file = paths.len();
+            paths.push(path.to_owned());
+            let path = Path::new(path);
+            self.files.push(
+                path.strip_prefix(root)
+                    .unwrap_or(path)
+                    .display()
+                    .to_string(),
+            );
+            self.folder_rows.push(FolderRow {
+                file,
+                request: None,
+            });
+            self.folder_rows
+                .extend(entries.iter().map(|entry| FolderRow {
+                    file,
+                    request: Some(FolderRequest {
+                        index: entry.index,
+                        method: entry.method.clone(),
+                        label: if entry.name.is_empty() {
+                            entry.url.clone()
+                        } else {
+                            entry.name.clone()
+                        },
+                        exchange: None,
+                    }),
+                }));
+        });
+        paths
+    }
+
+    fn update_folder_rows(&mut self, file: usize, report: &Value) {
+        let start = self.folder_rows.partition_point(|row| row.file < file);
+        let end = self.folder_rows.partition_point(|row| row.file <= file);
+        // Keep unexecuted requests in source order, even if Hurl skipped earlier entries.
+        let mut requests = BTreeMap::new();
+        for row in &mut self.folder_rows[start..end] {
+            if let Some(request) = row.request.take() {
+                requests.insert((request.index, 0), request);
+            }
+        }
+        for (entry_id, entry) in list(&report["entries"]).iter().enumerate() {
+            let index = entry["index"].as_u64().map_or(entry_id + 1, |i| i as usize);
+            let calls = list(&entry["calls"]);
+            if calls.is_empty()
+                && let Some(request) = requests.get_mut(&(index, 0))
+            {
+                request.exchange = Some((entry_id, 0));
+            }
+            for (call_id, call) in calls.iter().enumerate() {
+                let request = &call["request"];
+                requests.insert(
+                    (index, call_id),
+                    FolderRequest {
+                        index,
+                        method: text(&request["method"]).to_owned(),
+                        label: text(&request["url"]).to_owned(),
+                        exchange: Some((entry_id, call_id)),
+                    },
+                );
+            }
+        }
+        let header = FolderRow {
+            file,
+            request: None,
+        };
+        let rows = requests.into_values().map(|request| FolderRow {
+            file,
+            request: Some(request),
+        });
+        self.folder_rows
+            .splice(start..end, std::iter::once(header).chain(rows));
+    }
+
     pub fn folder_summary(&self) -> String {
         let stopped = self.passed + self.failed < self.files.len();
         format!(
@@ -240,11 +368,28 @@ impl Results {
         )
     }
 
+    pub fn entries(&self) -> &[Value] {
+        let Some(report) = self.reports.get(&self.selected) else {
+            return &[];
+        };
+        let entries = list(&report["entries"]);
+        match self.selected_entry {
+            Some(i) => &entries[i..=i],
+            None => entries,
+        }
+    }
+
+    pub fn failed(&self) -> bool {
+        if self.selected_entry.is_some() {
+            self.entries()[0]["failed"] == true
+        } else {
+            self.reports[&self.selected]["success"] == false
+        }
+    }
+
     fn exchanges(&self) -> impl Iterator<Item = (&Value, &Value)> {
-        self.reports
-            .get(&self.selected)
-            .into_iter()
-            .flat_map(|report| list(&report["entries"]))
+        self.entries()
+            .iter()
             .flat_map(|entry| list(&entry["calls"]).iter().map(move |call| (entry, call)))
     }
 
@@ -253,15 +398,33 @@ impl Results {
     }
 
     pub fn select_report(&mut self, index: usize, window: &mut Window, cx: &mut App) {
+        self.select_exchange(index, None, window, cx);
+    }
+
+    pub fn select_exchange(
+        &mut self,
+        index: usize,
+        exchange: Option<(usize, usize)>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         self.selected = index;
+        self.selected_entry = exchange.map(|(entry, _)| entry);
         self.show_request = false;
         let count = self.calls().count();
-        self.pane = if count == 0 || self.reports[&index]["cancelled"] == true {
-            Pane::Tests
-        } else {
-            Pane::PrettyBody
-        };
-        self.call = count.saturating_sub(1);
+        // Folder runs start with Pane::default() and keep the user's choice across reports.
+        if self.files.is_empty() {
+            self.pane = if self.reports[&index]["cancelled"] == true {
+                Pane::Tests
+            } else if self.failed() {
+                Pane::Console
+            } else if count == 0 {
+                Pane::Tests
+            } else {
+                Pane::PrettyBody
+            };
+        }
+        self.call = exchange.map_or_else(|| count.saturating_sub(1), |(_, call)| call);
         self.timeline = Timeline::default();
         self.timing_details = false;
         self.formatted = false;
@@ -276,6 +439,7 @@ impl Results {
                 self.failed += 1;
             }
             limit_folder_payload(&mut report, &mut self.retained_bytes);
+            self.update_folder_rows(index, &report);
         }
         self.reports.insert(index, report);
         // A later completion must not replace the response the user is inspecting.
@@ -285,6 +449,9 @@ impl Results {
     }
 
     pub fn refresh(&mut self, window: &mut Window, cx: &mut App) {
+        self.test_lines = Rc::default();
+        self.linked_test = None;
+        self.panel.set_offset(Default::default());
         self.preview = None;
         self.notice = None;
         self.output = None;
@@ -299,6 +466,14 @@ impl Results {
             .exchanges()
             .nth(self.call)
             .unwrap_or((&Value::Null, &Value::Null));
+        if call.is_null() && !matches!(self.pane, Pane::Tests | Pane::Console) {
+            self.notice = Some(if report["cancelled"] == true {
+                "Execution cancelled. See Tests for details.".into()
+            } else {
+                "No HTTP exchange. See Tests or Console for details.".into()
+            });
+            return;
+        }
         if self.show_request {
             self.output = Some(code(
                 sent_request(entry, &call["request"]),
@@ -400,7 +575,6 @@ impl Results {
                 }
             }
             Pane::Headers => (headers(&call["response"]), "text"),
-            Pane::Timeline if call.is_null() => (text(&report["errors"]).to_owned(), "text"),
             Pane::Timeline => (
                 format!(
                     "#{}  {}\n{} {}  HTTP {}\n{:#}\n",
@@ -415,10 +589,13 @@ impl Results {
             ),
             Pane::Tests => {
                 let mut output = String::new();
+                let mut lines = Vec::new();
+                let mut start = 0;
+                let mut line = 0;
                 if report["cancelled"] == true {
                     output.push_str("Execution cancelled.\n");
                 }
-                for entry in list(&report["entries"]) {
+                for entry in self.entries() {
                     writeln!(
                         output,
                         "Request #{}  (line {})",
@@ -426,6 +603,10 @@ impl Results {
                     )
                     .unwrap();
                     for check in list(&entry["asserts"]) {
+                        // Messages from a previous check can span several editor lines.
+                        line += output[start..].matches('\n').count();
+                        start = output.len();
+                        lines.push(line);
                         let status = if check["success"] == true {
                             "PASS"
                         } else {
@@ -447,17 +628,30 @@ impl Results {
                         writeln!(output, "{}", text(error)).unwrap();
                     }
                 }
-                output.push_str(text(&report["errors"]));
+                if self.selected_entry.is_none() {
+                    output.push_str(text(&report["errors"]));
+                }
+                self.test_lines = lines.into();
                 (output, "text")
             }
-            Pane::Console => (
-                format!(
-                    "{}\n\n{}",
+            Pane::Console => {
+                let trace = text(&report["stderr"]);
+                if self.failed() {
+                    self.panel.scroll_to_bottom();
+                }
+                self.output = Some(crate::editor::console(
                     text(&report["command"]),
-                    text(&report["stderr"])
-                ),
-                "text",
-            ),
+                    if trace.is_empty() {
+                        text(&report["errors"])
+                    } else {
+                        trace
+                    },
+                    self.failed(),
+                    window,
+                    cx,
+                ));
+                return;
+            }
         };
         self.language = language;
         self.output = Some(code(content, language, window, cx));
@@ -719,6 +913,69 @@ pub fn path_at(source: &str, language: &str, offset: usize) -> Option<String> {
 mod tests {
     use super::{Results, Timeline, path_at};
     use serde_json::json;
+
+    #[gpui_kit::test]
+    fn folder_methods_keep_skipped_entries_and_separate_redirects(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(crate::init);
+        cx.add_empty_window().update(|w, cx| {
+            let mut results = Results {
+                files: vec!["redirect.hurl".into()],
+                ..Default::default()
+            };
+            for index in 1..=3 {
+                results.folder_rows.push(super::FolderRow {
+                    file: 0,
+                    request: Some(super::FolderRequest {
+                        index,
+                        method: "GET".into(),
+                        label: format!("/{index}"),
+                        exchange: None,
+                    }),
+                });
+            }
+            results.insert(0, json!({"success":false, "entries":[
+                {"index":2,"calls":[
+                    {"request":{"method":"GET","url":"/2"},"response":{"body":{"text":"redirect"}}},
+                    {"request":{"method":"GET","url":"/users"},"response":{"body":{"text":"users"}}}
+                ]},
+                {"index":3,"failed":true,"calls":[]}
+            ]}), w, cx);
+            let methods: Vec<_> = results
+                .folder_rows
+                .iter()
+                .filter_map(|row| row.request.as_ref())
+                .collect();
+            assert_eq!(methods.len(), 4);
+            assert_eq!(methods[0].exchange, None);
+            assert_eq!(methods[2].label, "/users");
+            for (row, body) in [(1, "redirect"), (2, "users")] {
+                let exchange = results.folder_rows[row + 1]
+                    .request
+                    .as_ref()
+                    .unwrap()
+                    .exchange;
+                results.select_exchange(0, exchange, w, cx);
+                assert_eq!(
+                    results.output.as_ref().unwrap().read(cx).value().as_ref(),
+                    body
+                );
+            }
+            let failed = results.folder_rows[4].request.as_ref().unwrap().exchange;
+            results.select_exchange(0, failed, w, cx);
+            assert!(results.pane == super::Pane::PrettyBody);
+            assert!(
+                results
+                    .notice
+                    .as_ref()
+                    .unwrap()
+                    .contains("No HTTP exchange")
+            );
+            assert!(results.output.is_none());
+            assert_eq!(results.calls().count(), 0);
+        });
+    }
 
     #[gpui_kit::test]
     fn large_folder_keeps_first_response_and_limits_payload_not_metadata(
