@@ -5,6 +5,49 @@ use std::fs;
 use std::path::Path;
 
 impl Workspace {
+    pub(super) fn load_variable_files(&mut self) {
+        let settings = &mut self.settings;
+        // A selected or edited .env may originally have been discovered by a scan.
+        let files = settings
+            .variable_files
+            .keys()
+            .chain(&settings.selected_variables)
+            .chain(
+                settings
+                    .open_tabs
+                    .iter()
+                    .filter(|tab| tab.kind == crate::model::TabKind::VariableFile)
+                    .map(|tab| &tab.path),
+            )
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        settings.missing_variables.clear();
+        for file in files {
+            let path = Path::new(&file);
+            if settings.hidden_variable_files.contains(&file) {
+                continue;
+            }
+            match collection::read_variable_file(&self.core.config_dir, path) {
+                Ok(rows) => {
+                    self.variable_keys
+                        .insert(file, rows.into_iter().map(|v| v.name).collect());
+                }
+                Err(_)
+                    if matches!(path.try_exists(), Ok(false))
+                        && collection::variable_file_key(path).is_ok() =>
+                {
+                    self.variable_keys.remove(&file);
+                    settings
+                        .variable_files
+                        .entry(file.clone())
+                        .or_insert_with(|| path.parent().map(|dir| dir.display().to_string()));
+                    settings.missing_variables.insert(file);
+                }
+                Err(error) => self.error = Some(error),
+            }
+        }
+    }
+
     pub(super) fn variable_applies(
         &self,
         root: &str,
@@ -61,6 +104,10 @@ impl Workspace {
             .into_iter()
             .map(update)
             .collect();
+        settings.missing_variables = std::mem::take(&mut settings.missing_variables)
+            .into_iter()
+            .map(update)
+            .collect();
         for path in &mut settings.selected_variables {
             if let Some(new) = relocate(path) {
                 *path = new;
@@ -77,6 +124,7 @@ impl Workspace {
         self.variable_keys
             .insert(path.clone(), values.into_iter().map(|v| v.name).collect());
         self.settings.hidden_variable_files.remove(&path);
+        self.settings.missing_variables.remove(&path);
         let scope = if global {
             None
         } else {
@@ -136,7 +184,9 @@ impl Workspace {
         self.edits.remove(&Key::Environment(path.into()));
         self.variable_keys.remove(path);
         self.settings.variable_files.remove(path);
-        self.settings.hidden_variable_files.insert(path.into());
+        if !self.settings.missing_variables.remove(path) {
+            self.settings.hidden_variable_files.insert(path.into());
+        }
         self.settings.selected_variables.retain(|p| p != path);
         self.persist();
         Ok(())

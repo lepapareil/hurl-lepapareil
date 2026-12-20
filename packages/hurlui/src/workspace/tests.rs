@@ -7,15 +7,43 @@ use std::fs;
 use std::path::Path;
 
 #[cfg(target_os = "linux")]
+mod visual;
+
+#[cfg(target_os = "linux")]
+fn compare_screenshot(name: &str, actual: &image::RgbaImage) -> anyhow::Result<()> {
+    let references = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/screenshots");
+    let output = references.join("actual");
+    fs::create_dir_all(&output)?;
+    actual.save(output.join(name))?;
+    assert!(
+        actual.pixels().filter(|p| **p != actual[(0, 0)]).count() > 10000,
+        "blank {name}"
+    );
+    let baseline = references.join(name);
+    if std::env::var_os("HURLUI_UPDATE_SCREENSHOTS").as_deref() == Some("1".as_ref()) {
+        actual.save(baseline)?;
+        return Ok(());
+    }
+    let expected = image::open(baseline)?.into_rgba8();
+    assert_eq!(expected.dimensions(), actual.dimensions());
+    let changed = expected
+        .pixels()
+        .zip(actual.pixels())
+        .filter(|(a, b)| (0..3).any(|c| a[c].abs_diff(b[c]) > 24))
+        .count();
+    let ratio = changed as f64 / f64::from(actual.width() * actual.height());
+    println!("{name}: {changed} changed pixels ({ratio:.4})");
+    assert!(ratio < 0.005, "{name}: see {}", output.display());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires a Linux wgpu adapter and DejaVu fonts"]
 fn visual_regression() -> anyhow::Result<()> {
     use gpui_kit::{HeadlessAppContext, assets::AllAssets, component::Theme, platform};
     use std::sync::Arc;
 
-    let references = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/screenshots");
-    let output = references.join("actual");
-    fs::create_dir_all(&output)?;
     let mut cx = HeadlessAppContext::with_platform(
         platform::current_platform(true).text_system(),
         Arc::new(AllAssets),
@@ -31,9 +59,8 @@ fn visual_regression() -> anyhow::Result<()> {
             let view = cx.new(|cx| Workspace::new(dir.path().to_owned(), w, cx));
             Theme::update(cx, |t| {
                 t.motion.duration_normal = std::time::Duration::ZERO;
-                t.font_family = "DejaVu Sans".into();
-                t.mono_font_family = "DejaVu Sans Mono".into();
             });
+            visual::screenshot_fonts(cx);
             cx.new(|cx| Root::new(view, w, cx))
         })?;
         cx.simulate_window_scale_factor_change(handle.into(), 1.);
@@ -50,27 +77,8 @@ fn visual_regression() -> anyhow::Result<()> {
         cx.update_window(handle.into(), |_, w, cx| w.render_frame(cx))?;
         let actual = cx.capture_screenshot(handle.into())?;
         let name = format!("{theme}-{width}x{height}.png");
-        actual.save(output.join(&name))?;
         assert_eq!(actual.dimensions(), (width, height));
-        assert!(
-            actual.pixels().filter(|p| **p != actual[(0, 0)]).count() > 10000,
-            "blank {name}"
-        );
-        let baseline = references.join(&name);
-        if std::env::var_os("HURLUI_UPDATE_SCREENSHOTS").as_deref() == Some("1".as_ref()) {
-            actual.save(baseline)?;
-            continue;
-        }
-        let expected = image::open(baseline)?.into_rgba8();
-        assert_eq!(expected.dimensions(), actual.dimensions());
-        let changed = expected
-            .pixels()
-            .zip(actual.pixels())
-            .filter(|(a, b)| (0..3).any(|c| a[c].abs_diff(b[c]) > 24))
-            .count();
-        let ratio = changed as f64 / f64::from(width * height);
-        println!("{name}: {changed} changed pixels ({ratio:.4})");
-        assert!(ratio < 0.005, "{name}: see {}", output.display());
+        compare_screenshot(&name, &actual)?;
         if theme == "light" {
             let (left, right) = cx.update_window(handle.into(), |_, w, cx| {
                 w.click("sidebar", cx);
@@ -146,6 +154,7 @@ fn hover_cursor_distinguishes_actions_from_disabled_buttons_and_text(cx: &mut Te
 
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("test.hurl"), "GET https://example.org\n").unwrap();
+    fs::write(dir.path().join("local.env"), "mode=test\n").unwrap();
     let mut settings = Settings::default();
     settings
         .collections
@@ -166,6 +175,19 @@ fn hover_cursor_distinguishes_actions_from_disabled_buttons_and_text(cx: &mut Te
             );
         });
     };
+    for id in [
+        "about",
+        "sidebar",
+        "commands",
+        "filter-regex",
+        "refresh",
+        "layout",
+        "theme",
+        "preferences",
+        "select-variables",
+    ] {
+        hover(id.into(), PointingHand, cx);
+    }
     hover("filter".into(), IBeam, cx);
     hover("fit-workspace".into(), ResizeColumn, cx);
     hover("tree-view".into(), PointingHand, cx);
@@ -177,12 +199,18 @@ fn hover_cursor_distinguishes_actions_from_disabled_buttons_and_text(cx: &mut Te
         .unwrap();
     advance(cx, 350);
     hover(("file", 1usize).into(), PointingHand, cx);
+    for action in ["runner", "Duplicate", "Rename", "Import cURL", "Delete"] {
+        hover((action, 1usize).into(), PointingHand, cx);
+    }
     cx.update_window(handle.into(), |_, w, cx| w.click(("file", 1usize), cx))
         .unwrap();
     cx.run_until_parked();
     hover(("tab", 0usize).into(), PointingHand, cx);
+    hover("close-tab".into(), PointingHand, cx);
     hover("run".into(), PointingHand, cx);
+    hover("clear-results".into(), Arrow, cx);
     hover("undo".into(), Arrow, cx);
+    hover("redo".into(), Arrow, cx);
     hover("manage-variables".into(), PointingHand, cx);
     cx.update_window(handle.into(), |_, w, cx| {
         w.click("manage-variables", cx);
@@ -191,12 +219,32 @@ fn hover_cursor_distinguishes_actions_from_disabled_buttons_and_text(cx: &mut Te
     .unwrap();
     advance(cx, 350);
     hover("variable-name".into(), IBeam, cx);
+    hover("browse-variable-location".into(), PointingHand, cx);
     hover("global-variables".into(), PointingHand, cx);
     hover("cancel".into(), PointingHand, cx);
     hover("ok".into(), PointingHand, cx);
     cx.update_window(handle.into(), |_, w, cx| w.click("cancel", cx))
         .unwrap();
     advance(cx, 350);
+    hover("new-variables".into(), PointingHand, cx);
+    hover("open-variables".into(), PointingHand, cx);
+    for action in [
+        "rename-variable",
+        "edit-variable",
+        "move-variable",
+        "scope-private",
+        "scope-global",
+        "copy-variable",
+        "remove-variable",
+    ] {
+        hover((action, 0usize).into(), PointingHand, cx);
+    }
+    cx.update_window(handle.into(), |_, w, cx| w.click(("file", 0usize), cx))
+        .unwrap();
+    cx.run_until_parked();
+    for action in ["runner-sequential", "runner-parallel"] {
+        hover(action.into(), PointingHand, cx);
+    }
     cx.update_window(handle.into(), |_, w, cx| w.click("commands", cx))
         .unwrap();
     advance(cx, 350);
@@ -824,13 +872,15 @@ fn restore_order_and_selection_without_edit_history_or_results(cx: &mut TestAppC
             && !saved.contains("report-only")
             && !saved.contains("example.org")
     );
-    fs::remove_file(missing).unwrap();
+    fs::remove_file(&missing).unwrap();
     let (next, restored) = mount(dir.path(), cx);
     cx.update_window(next.into(), |_, w, cx| {
         w.render_frame(cx);
         let ui = restored.read(cx);
-        assert_eq!(ui.tabs.len(), 3);
-        assert_eq!(ui.tabs[2].title, last.to_str().unwrap());
+        assert!(ui.error.is_none(), "{:?}", ui.error);
+        assert_eq!(ui.tabs.len(), 4);
+        assert_eq!(ui.tabs[3].title, last.to_str().unwrap());
+        assert!(matches!(ui.tabs[2].document, super::Document::Missing(..)));
         assert_eq!(ui.active, 1);
         assert!(
             ui.selected
@@ -848,11 +898,107 @@ fn restore_order_and_selection_without_edit_history_or_results(cx: &mut TestAppC
                 .iter()
                 .all(|t| !t.dirty.get() && t.running.is_none() && t.results.reports.is_empty())
         );
+        assert!(
+            !w.try_find(("forget-tab", 2usize))
+                .is_some_and(|b| b.visible())
+        );
+        w.hover(("tab-title", 2usize), cx);
+        w.render_frame(cx);
+        let forget = w.find(("forget-tab", 2usize));
+        assert!(forget.visible());
+        assert!(forget.label().unwrap().contains(missing.to_str().unwrap()));
+        w.click(("forget-tab", 2usize), cx);
+        assert!(w.find("url").visible());
         w.press("secondary-w", cx);
     })
     .unwrap();
     cx.run_until_parked();
     assert_eq!(Settings::load(dir.path()).unwrap().open_tabs.len(), 2);
+}
+
+#[gpui_kit::test]
+fn restore_missing_paths_but_skip_deleted_requests(cx: &mut TestAppContext) {
+    use crate::model::{SavedTab, TabKind};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("api");
+    fs::create_dir(&root).unwrap();
+    let root = root.display().to_string();
+    let gone = dir.path().join("unmounted").display().to_string();
+    let file = format!("{root}/list.hurl");
+    let absent = format!("{root}/gone.hurl");
+    let vars = format!("{root}/local.env");
+    fs::write(&file, "GET https://example.org/remaining\n").unwrap();
+    let mut settings = Settings {
+        collections: vec![root.clone(), gone.clone()],
+        selected_variables: vec![vars.clone()],
+        show_requests: true,
+        ..Settings::default()
+    };
+    for (folder, path, kind, entry) in [
+        ("", vars.as_str(), TabKind::VariableFile, None),
+        (&root, &absent, TabKind::Hurl, Some(1)),
+        (&root, &absent, TabKind::Hurl, None),
+        (&root, &file, TabKind::Hurl, Some(2)),
+        (&root, &file, TabKind::Hurl, Some(1)),
+        (&gone, &gone, TabKind::Runner, None),
+    ] {
+        settings.open_tabs.push(SavedTab {
+            root: folder.into(),
+            path: path.into(),
+            active: kind == TabKind::VariableFile,
+            kind,
+            entry,
+        });
+    }
+    settings.save(dir.path()).unwrap();
+    let (handle, ui) = mount(dir.path(), cx);
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let state = ui.read(cx);
+        assert!(state.error.is_none(), "{:?}", state.error);
+        assert_eq!(state.tabs.len(), 4);
+        assert_eq!(state.rows.len(), 5);
+        assert!(state.rows[2].target == super::Target::Entry(1));
+        assert_eq!(state.rows[3].path, absent);
+        assert_eq!(state.rows[4].path, gone);
+        assert_eq!(
+            w.find("select-variables").label(),
+            Some("no variable files")
+        );
+        assert!(!state.settings.variable_available(&root, &file, &vars));
+        assert!(w.try_find(("edit-variable", 0usize)).is_none());
+        assert!(w.try_find(("runner", 3usize)).is_none());
+        assert!(w.try_find(("runner", 4usize)).is_none());
+    })
+    .unwrap();
+    let saved = Settings::load(dir.path()).unwrap();
+    assert_eq!(saved.open_tabs.len(), 4);
+    assert!(saved.variable_files.contains_key(&vars));
+    let (handle, ui) = mount(dir.path(), cx);
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.hover(("missing-name", 0usize), cx);
+        w.render_frame(cx);
+        assert!(w.find(("forget-variable", 0usize)).visible());
+        w.click(("forget-variable", 0usize), cx);
+        for i in [4usize, 3] {
+            w.hover(("file", i), cx);
+            w.render_frame(cx);
+            assert!(w.find(("forget-item", i)).visible());
+            w.click(("forget-item", i), cx);
+        }
+        let state = ui.read(cx);
+        assert!(state.error.is_none(), "{:?}", state.error);
+        assert_eq!(state.tabs.len(), 2);
+        assert_eq!(state.rows.len(), 3);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let saved = Settings::load(dir.path()).unwrap();
+    assert_eq!(saved.collections, [root]);
+    assert!(saved.variable_files.is_empty() && saved.selected_variables.is_empty());
+    assert_eq!(saved.open_tabs.len(), 2);
+    assert!(Path::new(&file).is_file());
 }
 
 #[gpui_kit::test]
@@ -1588,6 +1734,89 @@ fn rename_file_folder_and_root_keeps_tabs_and_environment(cx: &mut TestAppContex
     );
     assert_eq!(saved.open_tabs[0].root, renamed);
     assert_eq!(saved.open_tabs[0].path, file.to_str().unwrap());
+}
+
+#[gpui_kit::test]
+fn saved_run_follows_rename_but_not_a_duplicate(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = "GET https://example.org/orders\nHTTP 200\n";
+    fs::write(dir.path().join("list.hurl"), source).unwrap();
+    let mut settings = Settings::default();
+    settings.collections.push(dir.path().display().to_string());
+    settings.save(dir.path()).unwrap();
+    let (handle, ui) = mount(dir.path(), cx);
+    cx.update_window(handle.into(), |_, w, cx| w.click(("file", 1usize), cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        ui.update(cx, |ui, cx| {
+            let tab = &mut ui.tabs[0];
+            tab.results.insert(
+                0,
+                serde_json::json!({
+                    "file": tab.path, "success": false, "cancelled": false, "durationMs": 10,
+                    "entries": [{"failed":true}, {"failed":false}, {"failed":true}]
+                }),
+                w,
+                cx,
+            );
+            tab.save_run(dir.path()).unwrap();
+            cx.notify();
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    for (action, name) in [("Rename", "orders"), ("Duplicate", "copy")] {
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.hover(("file", 1usize), cx);
+            w.click((action, 1usize), cx);
+            w.input(name, cx);
+            w.click("confirm", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            fs::read_to_string(dir.path().join(format!("{name}.hurl"))).unwrap(),
+            source
+        );
+    }
+    let (handle, restored) = mount(dir.path(), cx);
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let ui = restored.read(cx);
+        assert_eq!(ui.tabs.len(), 2);
+        assert_eq!(
+            w.find(("tab-status", 0usize)).label(),
+            Some("2 tests failed")
+        );
+        assert_eq!(
+            ui.tabs[0].results.reports[&0]["file"],
+            dir.path().join("orders.hurl").to_str().unwrap()
+        );
+        assert_eq!(Path::new(&ui.tabs[1].path), dir.path().join("copy.hurl"));
+        assert!(ui.tabs[1].results.reports.is_empty());
+        assert!(w.try_find(("tab-status", 1usize)).is_none());
+    })
+    .unwrap();
+    let path = dir.path().join("orders.hurl");
+    fs::remove_file(&path).unwrap();
+    let (_, missing) = mount(dir.path(), cx);
+    cx.read(|cx| {
+        let tab = &missing.read(cx).tabs[0];
+        assert!(matches!(tab.document, super::Document::Missing(..)));
+        assert!(tab.results.reports.is_empty());
+        assert!(tab.saved_run.is_some());
+    });
+    fs::write(&path, source).unwrap();
+    let (_, recovered) = mount(dir.path(), cx);
+    cx.read(|cx| {
+        let tab = &recovered.read(cx).tabs[0];
+        assert!(matches!(tab.document, super::Document::File(_)));
+        assert_eq!(
+            tab.results.test_status(),
+            Some((false, "2 tests failed".into()))
+        );
+    });
 }
 
 #[gpui_kit::test]
@@ -2802,6 +3031,73 @@ fn manage_external_variable_file_and_preserve_its_secrets(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn browse_variable_file_can_cancel_then_duplicate_only_public_values(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("local.env");
+    fs::write(&file, "mode=demo\n").unwrap();
+    let (handle, ui) = mount(dir.path(), cx);
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.click("manage-variables", cx);
+        w.click("open-variables", cx);
+        w.click("variable-location", cx);
+        w.input("keep this text", cx);
+        w.click("browse-variable-location", cx);
+    })
+    .unwrap();
+    cx.simulate_path_prompt_response(|options| {
+        assert!(options.files && !options.directories && !options.multiple);
+        None
+    });
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find("variable-location").value(), Some("keep this text"));
+        w.click("browse-variable-location", cx);
+    })
+    .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![file.clone()]));
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find("variable-location").value(), file.to_str());
+        w.click("ok", cx);
+    })
+    .unwrap();
+    advance(cx, 350);
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.click(("secret", 1usize), cx);
+        w.click(("name", 1usize), cx);
+        w.input("token", cx);
+        w.click(("value", 1usize), cx);
+        w.input("private-example", cx);
+    })
+    .unwrap();
+    advance(cx, 350);
+    let root = dir.path().to_str().unwrap();
+    assert_eq!(
+        hurlui_core::store::secrets(dir.path(), root, "local")[0].value,
+        "private-example"
+    );
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.click(("copy-variable", 0usize), cx);
+        assert_eq!(w.find("variable-location").value(), Some(root));
+        w.click("variable-name", cx);
+        w.input("copy", cx);
+        w.click("ok", cx);
+    })
+    .unwrap();
+    advance(cx, 350);
+    let copy = dir.path().join("copy.env");
+    assert_eq!(fs::read_to_string(&copy).unwrap(), "mode=demo\n");
+    assert!(hurlui_core::store::secrets(dir.path(), root, "copy").is_empty());
+    cx.read(|cx| {
+        let ui = ui.read(cx);
+        assert_eq!(ui.variable_files().len(), 2);
+        assert_eq!(Path::new(&ui.tabs[ui.active].path), file);
+    });
+}
+
+#[gpui_kit::test]
 fn filter_variables_and_reject_duplicate_names(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let env = dir.path().join("local.env");
@@ -3113,6 +3409,8 @@ fn stop_only_one_tab_and_inspect_the_other_after_reindexing(cx: &mut TestAppCont
         w.render_frame(cx);
         let run = w.find("run").bounds();
         let stop = w.find("stop").bounds();
+        assert!(w.find("clear-results").bounds().left() >= stop.right());
+        assert_eq!(w.find("clear-results").disabled(), Some(true));
         assert_eq!(run.top(), stop.top());
         assert!(stop.left() >= run.right() && stop.left() - run.right() < px(16.));
         w.click_with_options(
@@ -3139,6 +3437,11 @@ fn stop_only_one_tab_and_inspect_the_other_after_reindexing(cx: &mut TestAppCont
         w.render_frame(cx);
         assert!(!ui.read(cx).has_runs());
         assert_eq!(ui.read(cx).tabs[0].results.reports[&0]["cancelled"], true);
+        assert!(w.try_find(("tab-status", 0usize)).is_none());
+        assert_eq!(
+            w.find(("tab-status", 1usize)).label(),
+            Some("2 tests passed")
+        );
         let cancelled = ui.read(cx).tabs[0].results.output.as_ref().unwrap();
         assert!(
             cancelled
@@ -3373,6 +3676,10 @@ fn run_hovered_file_opens_once_and_executes_the_whole_file(cx: &mut TestAppConte
         assert_eq!(workspace.tabs[2].results.reports[&0]["success"], true);
         assert!(workspace.tabs[1].assist.is_none());
         w.click(("tab", 1usize), cx);
+        w.click("clear-results", cx);
+        assert!(w.find("raw-editor").visible());
+        assert!(w.try_find(("tab-status", 1usize)).is_none());
+        assert!(w.try_find("result-banner").is_none());
         w.click("tree-view", cx);
         w.press("down", cx);
         w.press("down", cx);
@@ -3394,6 +3701,14 @@ fn run_hovered_file_opens_once_and_executes_the_whole_file(cx: &mut TestAppConte
         w.click("url", cx);
         w.press("end", cx);
         w.input("-edited", cx);
+        w.click("clear-results", cx);
+        assert_eq!(
+            w.find("url").value(),
+            Some(format!("{base}/two-edited").as_str())
+        );
+        assert!(w.try_find("result-banner").is_none());
+        assert!(w.try_find(("tab-status", 2usize)).is_none());
+        assert_eq!(w.find("clear-results").disabled(), Some(true));
     })
     .unwrap();
     cx.update_window(handle.into(), |_, w, cx| {
@@ -3502,6 +3817,25 @@ fn folder_run_uses_filtered_files_regardless_of_view_and_keeps_chained_requests(
         assert_eq!(results.passed, 1);
         assert_eq!(results.test_status(), Some((true, "2 tests passed".into())));
     });
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click("runner-parallel", cx);
+        w.click("clear-results", cx);
+        assert_eq!(w.find("runner-parallel").selected(), Some(true));
+        assert!(w.try_find("result-banner").is_none());
+        assert!(w.try_find(("tab-status", 0usize)).is_none());
+        assert_eq!(ui.read(cx).tabs[0].results.files.len(), 2);
+        for i in 0..2usize {
+            assert!(
+                w.find(("folder-file", i))
+                    .label()
+                    .unwrap()
+                    .ends_with(": Ready")
+            );
+            assert!(w.try_find(("file-result-marker", i)).is_none());
+        }
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -3639,6 +3973,7 @@ fn folder_results_follow_file_order_when_jobs_finish_out_of_order(cx: &mut TestA
         };
         complete(2, w, cx);
         complete(0, w, cx);
+        assert!(w.try_find(("tab-status", 0usize)).is_none());
         let left = w.find("response-panel").bounds().left();
         w.double_click("fit-side-by-side", cx);
         w.render_frame(cx);
@@ -3661,6 +3996,10 @@ fn folder_results_follow_file_order_when_jobs_finish_out_of_order(cx: &mut TestA
         w.click("Next", cx);
         assert_eq!(w.find(("folder-file", 2usize)).selected(), Some(true));
         complete(1, w, cx);
+        assert_eq!(
+            w.find(("tab-status", 0usize)).label(),
+            Some("3 tests passed")
+        );
         w.click("Previous", cx);
         let results = &ui.read(cx).tabs[0].results;
         assert_eq!(
@@ -4647,6 +4986,88 @@ fn send_with_variable_files_and_inspect_response(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn tab_status_has_a_neutral_gap_and_cancels_a_short_or_interrupted_hold(cx: &mut TestAppContext) {
+    use gpui_kit::{CursorStyle, point};
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("list.hurl"), "GET https://example.org\n").unwrap();
+    let mut settings = Settings::default();
+    settings.collections.push(dir.path().display().to_string());
+    settings.save(dir.path()).unwrap();
+    let (handle, ui) = mount(dir.path(), cx);
+    cx.update_window(handle.into(), |_, w, cx| w.click(("file", 1usize), cx))
+        .unwrap();
+    cx.run_until_parked();
+    let (title, gap, spot) = cx
+        .update_window(handle.into(), |_, w, cx| {
+            ui.update(cx, |ui, cx| {
+                ui.tabs[0].results.insert(
+                    0,
+                    serde_json::json!({
+                        "success":true, "entries":[{"failed":false}]
+                    }),
+                    w,
+                    cx,
+                );
+                cx.notify();
+            });
+            w.render_frame(cx);
+            let title = w.find(("tab-title", 0usize)).bounds();
+            let button = w.find(("tab", 0usize)).bounds();
+            let dot = w.find(("tab-status", 0usize)).bounds();
+            assert!(dot.left() - button.right() >= px(5.));
+            (
+                title.center(),
+                point((button.right() + dot.left()) / 2., dot.center().y),
+                dot.center(),
+            )
+        })
+        .unwrap();
+    for (pos, style) in [
+        (title, CursorStyle::PointingHand),
+        (gap, CursorStyle::Arrow),
+        (spot, CursorStyle::PointingHand),
+    ] {
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.pointer_move(pos, None, cx);
+            w.render_frame(cx);
+        })
+        .unwrap();
+        cx.read(|app| {
+            assert_eq!(
+                app.debug_state()["windows"][0]["cursor_style"],
+                serde_json::json!(style)
+            );
+        });
+    }
+    for leave in [false, true] {
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.pointer_down(spot, MouseButton::Left, cx);
+        })
+        .unwrap();
+        advance(cx, 499);
+        cx.update_window(handle.into(), |_, w, cx| {
+            if leave {
+                w.pointer_move(gap, Some(MouseButton::Left), cx);
+                w.pointer_move(spot, Some(MouseButton::Left), cx);
+            } else {
+                w.pointer_up(spot, MouseButton::Left, cx);
+            }
+        })
+        .unwrap();
+        advance(cx, 100);
+        cx.update_window(handle.into(), |_, w, cx| {
+            if leave {
+                w.pointer_up(spot, MouseButton::Left, cx);
+            }
+            w.render_frame(cx);
+            assert!(w.find(("tab-status", 0usize)).visible());
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
 fn restore_last_run_per_tab_without_replay(cx: &mut TestAppContext) {
     if hurlui_core::runner::locate("hurl", "").is_none() {
         eprintln!("hurl not found: skipping HTTP test");
@@ -4735,7 +5156,7 @@ fn restore_last_run_per_tab_without_replay(cx: &mut TestAppContext) {
             assert_eq!(status.label(), Some(hint));
             let title = w.find(("tab-title", i)).bounds();
             let dot = status.bounds();
-            assert!((px(0.)..=px(6.)).contains(&(dot.left() - title.right())));
+            assert!((px(5.)..=px(9.)).contains(&(dot.left() - title.right())));
             assert!((dot.center().y - title.center().y).abs() <= px(1.));
             if i == restored.read(cx).active {
                 let tab = w.find(("tab-strip", i)).bounds();
@@ -4767,12 +5188,60 @@ fn restore_last_run_per_tab_without_replay(cx: &mut TestAppContext) {
     .unwrap();
     cx.run_until_parked();
     assert_eq!(fs::read_dir(&runs).unwrap().count(), 3);
-    let (_, reopened) = mount(dir.path(), cx);
-    cx.read(|cx| {
+    let (handle, reopened) = mount(dir.path(), cx);
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
         let ui = reopened.read(cx);
         assert_eq!(ui.tabs.len(), 2);
         assert_eq!(ui.tabs[0].results.reports.len(), 1);
         assert_eq!(ui.tabs[1].results.reports.len(), 2);
+        w.click(("tab", 0usize), cx);
+        w.click(("tab-status", 1usize), cx);
+    })
+    .unwrap();
+    advance(cx, 600);
+    for i in [1usize, 0] {
+        let spot = cx
+            .update_window(handle.into(), |_, w, cx| {
+                w.render_frame(cx);
+                let spot = w.find(("tab-status", i)).bounds().center();
+                w.pointer_down(spot, MouseButton::Left, cx);
+                w.pointer_move(
+                    spot + gpui_kit::point(px(1.), px(0.)),
+                    Some(MouseButton::Left),
+                    cx,
+                );
+                spot
+            })
+            .unwrap();
+        advance(cx, 499);
+        assert!(cx.read(|cx| !reopened.read(cx).tabs[i].results.reports.is_empty()));
+        advance(cx, 1);
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find(("tab-status", i)).is_none());
+            w.pointer_up(spot, MouseButton::Left, cx);
+            assert_eq!(reopened.read(cx).active, 0);
+            if i == 1 {
+                assert_eq!(w.find("result-banner").label(), Some("Passed"));
+                assert_eq!(reopened.read(cx).tabs[1].results.files.len(), 3);
+            }
+        })
+        .unwrap();
+    }
+    cx.update_window(handle.into(), |_, w, cx| {
+        assert_eq!(reopened.read(cx).active, 0);
+        assert!(w.try_find("result-banner").is_none());
+        assert!(w.find("url").visible());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(fs::read_dir(&runs).unwrap().count(), 0);
+    let (_, cleared) = mount(dir.path(), cx);
+    cx.read(|cx| {
+        let ui = cleared.read(cx);
+        assert_eq!(ui.tabs.len(), 2);
+        assert!(ui.tabs.iter().all(|tab| tab.results.reports.is_empty()));
     });
 }
 
@@ -4830,6 +5299,24 @@ fn restore_last_run_ignores_partial_cancelled_and_invalid_data(cx: &mut TestAppC
         );
         assert!(!ui.has_runs());
     });
+    let snapshot: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let index = super::runs::Index::load(dir.path()).unwrap();
+    let tab = &Settings::load(dir.path()).unwrap().open_tabs[0];
+    assert!(index.read_run(dir.path(), tab).unwrap().is_some());
+    for (key, invalid) in [
+        ("selected", serde_json::json!(1)),
+        ("files", serde_json::json!(["../outside.hurl"])),
+        (
+            "files",
+            serde_json::json!([dir.path().join("outside.hurl")]),
+        ),
+        ("files", serde_json::json!([])),
+    ] {
+        let mut bad = snapshot.clone();
+        bad[key] = invalid;
+        fs::write(&file, bad.to_string()).unwrap();
+        assert!(index.read_run(dir.path(), tab).is_err(), "{bad}");
+    }
     fs::write(file, "{").unwrap();
     let (_, damaged) = mount(dir.path(), cx);
     cx.read(|cx| {

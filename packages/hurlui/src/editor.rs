@@ -559,6 +559,7 @@ pub(crate) fn needs_row<T>(rows: &mut Vec<T>, empty: impl Fn(&T) -> bool) -> boo
 
 pub enum Document {
     Search,
+    Missing(crate::model::TabKind, crate::model::Target),
     File(Code),
     Entry(Box<Form>),
     Runner,

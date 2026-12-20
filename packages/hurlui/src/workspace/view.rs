@@ -35,10 +35,10 @@ use gpui_kit::prelude::{
     FluentBuilder, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled,
 };
 use gpui_kit::{
-    Action, Anchor, App, AppContext, BoxShadow, ClickEvent, ClipboardItem, Context, Div, ElementId,
-    EntityId, Focusable, FontWeight, Hsla, IntoElement, MouseButton, MouseMoveEvent, Pixels, Point,
-    Render, SharedString, StyledImage, Window, canvas, div, img, point, px, relative, rgb,
-    uniform_list,
+    Action, Anchor, Animation, AnimationExt, App, AppContext, BoxShadow, ClickEvent, ClipboardItem,
+    Context, Div, ElementId, EntityId, Focusable, FontWeight, Hsla, IntoElement, MouseButton,
+    MouseMoveEvent, Pixels, Point, Render, SharedString, StyledImage, Window, canvas, div, img,
+    point, px, relative, rgb, uniform_list,
 };
 use hurlui_core::{
     collection,
@@ -236,6 +236,52 @@ fn tool(
         .accessibility_label(label)
 }
 
+fn missing_hint(path: &str, folder: bool) -> String {
+    let kind = if folder { "Folder" } else { "File" };
+    format!("{kind} no longer exists at the expected location: {path}")
+}
+
+fn missing_item(
+    id: (&'static str, usize),
+    label: String,
+    hint: String,
+    cx: &App,
+    remove: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    let tooltip = format!("{hint}. Remove from history");
+    line()
+        .group("missing-item")
+        .w_full()
+        .cursor_default()
+        .text_color(cx.theme().muted_foreground)
+        .child(
+            div()
+                .id(("missing-name", id.1))
+                .test_support()
+                .aria_label(label.clone())
+                .flex_1()
+                .truncate()
+                .line_through()
+                .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+                .child(label),
+        )
+        .child(
+            div()
+                .flex_none()
+                .invisible()
+                .group_hover("missing-item", |d| d.visible())
+                .child(
+                    clickable(id)
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::X)
+                        .accessibility_label(tooltip.clone())
+                        .tooltip(tooltip)
+                        .on_click(remove),
+                ),
+        )
+}
+
 fn run_button(id: impl Into<ElementId>, label: &'static str, cx: &App) -> Button {
     clickable(id)
         .icon(IconName::Play)
@@ -249,6 +295,94 @@ fn run_button(id: impl Into<ElementId>, label: &'static str, cx: &App) -> Button
         )
         .xsmall()
         .size_full()
+}
+
+#[derive(Default)]
+struct StatusState {
+    hovered: bool,
+    hold: Option<gpui_kit::Task<()>>,
+}
+
+fn tab_status(
+    i: usize,
+    passed: bool,
+    hint: String,
+    w: &mut Window,
+    cx: &mut Cx,
+) -> impl IntoElement {
+    let tone = if passed {
+        BadgeTone::Success
+    } else {
+        BadgeTone::Failure
+    };
+    let state = w.use_keyed_state(("status-hover", i), cx, |_, _| StatusState::default());
+    let dot = div().size(px(9.)).rounded_full().bg(tone.color(cx));
+    let duration = cx.theme().motion.duration_slow * 5;
+    let dot = if state.read(cx).hovered && !duration.is_zero() {
+        dot.with_animation(
+            "status-pulse",
+            Animation::new(duration)
+                .repeat()
+                .with_easing(gpui_kit::bounce(gpui_kit::ease_in_out)),
+            |dot, progress| dot.opacity(1. - 0.6 * progress),
+        )
+        .into_any_element()
+    } else {
+        dot.into_any_element()
+    };
+    const HOLD_MS: u64 = 500;
+    let tooltip = format!("{hint}. Hold for {HOLD_MS} ms to clear results.");
+    let hover = state.clone();
+    let release = {
+        let state = state.clone();
+        move |_: &gpui_kit::MouseUpEvent, _: &mut Window, cx: &mut App| {
+            state.update(cx, |state, _| state.hold = None);
+        }
+    };
+    div()
+        .id(("tab-status", i))
+        .test_support()
+        .aria_label(hint)
+        .cursor_pointer()
+        .flex_none()
+        .size(px(17.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(dot)
+        .tooltip(move |w, cx| Tooltip::new(tooltip.clone()).build(w, cx))
+        .on_hover(move |inside, _, cx| {
+            hover.update(cx, |state, cx| {
+                state.hovered = *inside;
+                if !inside {
+                    state.hold = None;
+                }
+                cx.notify();
+            });
+        })
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |ui, _, w, cx| {
+                cx.stop_propagation();
+                let id = ui.tabs[i].dirty.clone();
+                let timer = cx
+                    .background_executor()
+                    .timer(std::time::Duration::from_millis(HOLD_MS));
+                let hold = cx.spawn_in(w, async move |this, cx| {
+                    timer.await;
+                    let _ = this.update_in(cx, |ui, w, cx| {
+                        if ui.tabs.get(i).is_some_and(|tab| {
+                            tab.dirty.same_document(&id) && tab.results.test_status().is_some()
+                        }) {
+                            ui.perform(w, cx, |ui, _, _| ui.clear_results(i));
+                        }
+                    });
+                });
+                state.update(cx, |state, _| state.hold = Some(hold));
+            }),
+        )
+        .on_mouse_up(MouseButton::Left, release.clone())
+        .on_mouse_up_out(MouseButton::Left, release)
 }
 
 impl RunMode {
@@ -2792,6 +2926,7 @@ impl Workspace {
                         "Refresh",
                         cx,
                         |ui, w, cx| {
+                            ui.load_variable_files();
                             for path in ui.settings.collections.clone() {
                                 ui.scan(path, w, cx);
                             }
@@ -2866,6 +3001,42 @@ impl Workspace {
                         range
                             .map(|i| {
                                 let row = &ui.rows[i];
+                                let missing_root =
+                                    row.depth == 0 && ui.missing_roots.contains(&row.root);
+                                if missing_root
+                                    || ui.tabs.iter().any(|t| {
+                                        t.root == row.root
+                                            && t.path == row.path
+                                            && matches!(t.document, Document::Missing(..))
+                                    })
+                                {
+                                    let row = row.clone();
+                                    let label = if missing_root {
+                                        basename(&row.path).to_owned()
+                                    } else {
+                                        row.text.clone()
+                                    };
+                                    return div()
+                                        .id(("file", i))
+                                        .test_support()
+                                        .aria_label(label.clone())
+                                        .w_full()
+                                        .h(px(30.))
+                                        .pl(px(6.) + indent_step * row.depth as f32)
+                                        .pr(px(17.))
+                                        .child(missing_item(
+                                            ("forget-item", i),
+                                            label,
+                                            missing_hint(&row.path, row.target == Target::Folder),
+                                            cx,
+                                            cx.listener(move |ui, _, w, cx| {
+                                                cx.stop_propagation();
+                                                ui.perform(w, cx, |ui, w, cx| {
+                                                    ui.forget_missing(&row, w, cx)
+                                                });
+                                            }),
+                                        ));
+                                }
                                 let active = ui.selected.as_ref().is_some_and(|s| {
                                     s.root == row.root
                                         && s.path == row.path
@@ -3502,6 +3673,16 @@ impl Workspace {
                     .disable_if(run.stopping),
                 );
             }
+            tools = tools.child(
+                tool(
+                    "clear-results",
+                    IconName::Eraser,
+                    "Clear results",
+                    cx,
+                    |ui, _, _| ui.clear_results(ui.active),
+                )
+                .disable_if(running || self.quitting || tab.results.reports.is_empty()),
+            );
         }
         let mut view = column().flex_1().gap_0().child(tools);
         if let Some(warning) = &tab.warning {
@@ -3565,6 +3746,13 @@ impl Workspace {
         let response_below = vertical || (stacked && tab.assist.is_some());
         let mut body = column().flex_1().p_3();
         match &tab.document {
+            Document::Missing(_, target) => {
+                return body
+                    .items_center()
+                    .justify_center()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(missing_hint(&tab.path, *target == Target::Folder));
+            }
             Document::Search => return self.source_view(cx),
             Document::VariableFiles => return self.variable_files_view(cx),
             Document::File(state) => {
@@ -4440,13 +4628,22 @@ impl Render for Workspace {
                                 } else {
                                     request_name
                                 };
-                                let title = tab.title.clone();
+                                let missing = matches!(tab.document, Document::Missing(..));
+                                let title = if let Document::Missing(_, target) = tab.document {
+                                    missing_hint(&tab.path, target == Target::Folder)
+                                } else {
+                                    tab.title.clone()
+                                };
+                                let close_hint =
+                                    missing.then(|| format!("{title}. Remove from history"));
+                                let status = tab.results.test_status();
                                 let tab_button = action(("tab", i), cx, move |ui, _, _| {
                                     ui.active = i;
                                     ui.sync_selection();
                                     Ok(())
                                 })
                                 .ghost()
+                                .when(status.is_some(), |b| b.pr_0())
                                 .aria_selected(active)
                                 .when(tab.running.is_some(), |b| {
                                     b.icon(Icon::new(IconName::Clock).text_color(cx.theme().info))
@@ -4462,40 +4659,21 @@ impl Render for Workspace {
                                     div()
                                         .id(("tab-title", i))
                                         .test_support()
+                                        .when(missing, |d| {
+                                            d.line_through().text_color(cx.theme().muted_foreground)
+                                        })
                                         .max_w(px(180.))
                                         .truncate()
                                         .tooltip(move |w, cx| {
                                             Tooltip::new(title.clone()).build(w, cx)
                                         })
                                         .child(label.clone()),
-                                )
-                                .when_some(
-                                    tab.results.test_status(),
-                                    |b, (passed, hint)| {
-                                        let tone = if passed {
-                                            BadgeTone::Success
-                                        } else {
-                                            BadgeTone::Failure
-                                        };
-                                        b.child(
-                                            div()
-                                                .id(("tab-status", i))
-                                                .test_support()
-                                                .aria_label(hint.clone())
-                                                .size(px(9.))
-                                                .flex_none()
-                                                .rounded_full()
-                                                .bg(tone.color(cx))
-                                                .tooltip(move |w, cx| {
-                                                    Tooltip::new(hint.clone()).build(w, cx)
-                                                }),
-                                        )
-                                    },
                                 );
                                 let workspace = cx.weak_entity();
                                 line()
                                     .id(("tab-strip", i))
                                     .test_support()
+                                    .when(missing, |d| d.group("missing-tab"))
                                     .relative()
                                     .cursor_pointer()
                                     .on_drag(
@@ -4535,10 +4713,43 @@ impl Render for Workspace {
                                     .when(active, |d| d.bg(cx.theme().background))
                                     .when(!active, |d| d.text_color(cx.theme().muted_foreground))
                                     .child(tab_button)
+                                    .when_some(status, |d, (passed, hint)| {
+                                        d.child(
+                                            div().flex_none().w(px(6.)).h_full().cursor_default(),
+                                        )
+                                        .child(tab_status(i, passed, hint, window, cx))
+                                    })
                                     .when_some(self.tab_variables(i, cx), |d, variables| {
                                         d.child(variables)
                                     })
-                                    .when(active, |d| {
+                                    .when_some(close_hint, |d, close_hint| {
+                                        d.pr(px(20.)).child(
+                                            div()
+                                                .absolute()
+                                                .top(px(1.))
+                                                .right(px(1.))
+                                                .invisible()
+                                                .group_hover("missing-tab", |d| d.visible())
+                                                .child(
+                                                    action(
+                                                        ("forget-tab", i),
+                                                        cx,
+                                                        move |ui, w, cx| {
+                                                            cx.stop_propagation();
+                                                            ui.close(i, w, cx);
+                                                            Ok(())
+                                                        },
+                                                    )
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(IconName::X)
+                                                    .size(px(16.))
+                                                    .accessibility_label(close_hint.clone())
+                                                    .tooltip(close_hint),
+                                                ),
+                                        )
+                                    })
+                                    .when(active && !missing, |d| {
                                         d.pr(px(20.)).child(
                                             div().absolute().top(px(1.)).right(px(1.)).child(
                                                 tool(

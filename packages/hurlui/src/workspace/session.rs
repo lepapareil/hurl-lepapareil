@@ -12,27 +12,35 @@ pub(super) struct Loaded {
 }
 
 pub(super) fn load(row: &Row, syntax: &runner::Hurlfmt, binary: &str) -> Result<Loaded, String> {
+    load_existing(row, syntax, binary)?.ok_or_else(|| "Request not found".into())
+}
+
+fn load_existing(
+    row: &Row,
+    syntax: &runner::Hurlfmt,
+    binary: &str,
+) -> Result<Option<Loaded>, String> {
     let raw = collection::read_text(&row.path)?;
     let warning = syntax.try_syntax_error(binary, &raw).unwrap_or_else(Some);
     let entry = if let Target::Entry(index) = row.target {
         let entries = hurlfile::parse(&raw);
         let hints = editor::FormHints::from_entries(&entries, index);
-        let entry = entries
-            .into_iter()
-            .find(|e| e.index == index)
-            .ok_or("Request not found")?;
+        let Some(entry) = entries.into_iter().find(|e| e.index == index) else {
+            return Ok(None);
+        };
         Some((entry, hints))
     } else {
         None
     };
-    Ok(Loaded {
+    Ok(Some(Loaded {
         raw,
         entry,
         warning,
-    })
+    }))
 }
 
 enum Restored {
+    Missing(Row, TabKind),
     Hurl(Row, Box<Loaded>),
     Runner(Row),
     Options(Row, String),
@@ -43,18 +51,38 @@ enum Restored {
 }
 
 impl SavedTab {
-    fn load(&self, syntax: &runner::Hurlfmt, binary: &str) -> Result<Restored, String> {
+    fn load(&self, syntax: &runner::Hurlfmt, binary: &str) -> Result<Option<Restored>, String> {
         match self.kind {
-            TabKind::Preferences => return Ok(Restored::Preferences),
-            TabKind::Search => return Ok(Restored::Search),
-            TabKind::VariableFiles => return Ok(Restored::VariableFiles),
-            TabKind::VariableFile => return Ok(Restored::VariableFile(self.path.clone())),
+            TabKind::Preferences => return Ok(Some(Restored::Preferences)),
+            TabKind::Search => return Ok(Some(Restored::Search)),
+            TabKind::VariableFiles => return Ok(Some(Restored::VariableFiles)),
+            TabKind::VariableFile => return Ok(Some(Restored::VariableFile(self.path.clone()))),
             _ => {}
         }
         let path = Path::new(&self.path);
         let root = Path::new(&self.root);
-        collection::check_collection_path(root, path)?;
-        let target = if path.is_dir() {
+        let missing = path.is_absolute()
+            && path.strip_prefix(root).is_ok_and(|relative| {
+                relative
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+            })
+            && matches!(path.try_exists(), Ok(false));
+        if !missing {
+            collection::check_collection_path(root, path)?;
+        }
+        let target = if missing {
+            match self.kind {
+                TabKind::Hurl if self.entry.is_some() => return Ok(None),
+                TabKind::Hurl if path != root => Target::File,
+                TabKind::Runner => Target::Folder,
+                TabKind::Options if path.extension().is_some_and(|ext| ext == "hurl") => {
+                    Target::File
+                }
+                TabKind::Options => Target::Folder,
+                _ => return Err("Invalid saved document".into()),
+            }
+        } else if path.is_dir() {
             Target::Folder
         } else if path != root && path.is_file() && self.entry != Some(0) {
             self.entry.map_or(Target::File, Target::Entry)
@@ -70,13 +98,17 @@ impl SavedTab {
             depth: path.components().count() - root.components().count()
                 + usize::from(matches!(target, Target::Entry(_))),
         };
+        if missing {
+            return Ok(Some(Restored::Missing(row, self.kind.clone())));
+        }
         match &self.kind {
-            TabKind::Hurl if target != Target::Folder => {
-                let data = load(&row, syntax, binary)?;
-                Ok(Restored::Hurl(row, Box::new(data)))
-            }
-            TabKind::Runner if target == Target::Folder => Ok(Restored::Runner(row)),
-            TabKind::Options => Ok(Restored::Options(row, editor::read_options(&self.path)?)),
+            TabKind::Hurl if target != Target::Folder => Ok(load_existing(&row, syntax, binary)?
+                .map(|data| Restored::Hurl(row, Box::new(data)))),
+            TabKind::Runner if target == Target::Folder => Ok(Some(Restored::Runner(row))),
+            TabKind::Options => Ok(Some(Restored::Options(
+                row,
+                editor::read_options(&self.path)?,
+            ))),
             _ => Err("Invalid saved document".into()),
         }
     }
@@ -95,6 +127,7 @@ impl Workspace {
             .rev()
             .filter_map(|(i, tab)| {
                 let (kind, entry) = match &tab.document {
+                    Document::Missing(kind, _) => (kind.clone(), None),
                     Document::File(_) => (TabKind::Hurl, None),
                     Document::Entry(form) if form.entry.index > 0 => {
                         (TabKind::Hurl, Some(form.entry.index))
@@ -180,11 +213,14 @@ impl Workspace {
                             | TabKind::VariableFile
                     ) || roots.contains(&t.root)
                 })
-                .map(|saved| {
-                    let result = saved
-                        .load(&syntax, &binary)
-                        .map(|tab| (tab, index.read_run(&config, &saved)));
-                    (saved, result)
+                .filter_map(|saved| {
+                    let result = match saved.load(&syntax, &binary) {
+                        Ok(None) => return None,
+                        Ok(Some(tab @ Restored::Missing(..))) => Ok((tab, Ok(None))),
+                        Ok(Some(tab)) => Ok((tab, index.read_run(&config, &saved))),
+                        Err(error) => Err(error),
+                    };
+                    Some((saved, result))
                 })
                 .collect::<Vec<_>>()
         });
@@ -242,6 +278,9 @@ impl Workspace {
                     if ui.tabs.len() == previous {
                         continue;
                     }
+                    if matches!(ui.tabs[ui.active].document, Document::Missing(..)) {
+                        ui.tabs[ui.active].saved_run = ui.run_index.id_for(&saved);
+                    }
                     match run {
                         Ok(Some((id, run))) => {
                             let tab = &mut ui.tabs[ui.active];
@@ -259,6 +298,7 @@ impl Workspace {
                 }
                 ui.opening = opening;
                 ui.prompt = prompt;
+                ui.refresh_rows(cx);
                 if let Some(index) = current.or(active) {
                     ui.active = index;
                 }
@@ -288,6 +328,23 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         match tab {
+            Restored::Missing(row, kind) => {
+                let title = match kind {
+                    TabKind::Runner => format!("{} runner", row.path),
+                    TabKind::Options => format!("{} options", row.path),
+                    _ => row.path.clone(),
+                };
+                if !self.activate(&title) {
+                    self.push(
+                        &row,
+                        title,
+                        Document::Missing(kind, row.target),
+                        String::new(),
+                        Dirty::default(),
+                    );
+                    self.tabs[self.active].message = "Missing".into();
+                }
+            }
             Restored::Hurl(row, data) => {
                 let title = row.tab_title();
                 if !self.pending.contains_key(&title) && !self.activate(&title) {
@@ -296,6 +353,9 @@ impl Workspace {
             }
             Restored::Runner(row) => self.preview_runner(&row),
             Restored::Options(row, raw) => self.options(&row, Some(raw), w, cx)?,
+            Restored::VariableFile(path) if self.settings.missing_variables.contains(&path) => {
+                self.manage_variables();
+            }
             Restored::VariableFile(path) => self.edit_variable_file(&path, w, cx)?,
             Restored::VariableFiles => self.manage_variables(),
             Restored::Preferences => self.preferences(w, cx)?,

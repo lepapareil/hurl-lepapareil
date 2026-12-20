@@ -1,4 +1,4 @@
-use super::{RunMode, Tab};
+use super::{RunMode, Tab, Workspace};
 use crate::model::{SavedTab, TabKind};
 use crate::results::{Results, summary};
 use gpui_kit::{App, Window};
@@ -58,6 +58,15 @@ impl Index {
         Ok(())
     }
 
+    pub(super) fn id_for(&self, tab: &SavedTab) -> Option<u64> {
+        let mut key = tab.clone();
+        key.active = false;
+        self.0
+            .iter()
+            .find(|(saved, _)| saved == &key)
+            .map(|(_, id)| *id)
+    }
+
     pub(super) fn read_run(
         &self,
         config: &Path,
@@ -66,9 +75,7 @@ impl Index {
         if !matches!(tab.kind, TabKind::Hurl | TabKind::Runner) {
             return Ok(None);
         }
-        let mut key = tab.clone();
-        key.active = false;
-        let Some((_, id)) = self.0.iter().find(|(saved, _)| saved == &key) else {
+        let Some(id) = self.id_for(tab) else {
             return Ok(None);
         };
         let mut run: Snapshot = read(&directory(config)?.join(format!("{id}.json")))?;
@@ -101,7 +108,7 @@ impl Index {
             };
             report["file"] = Value::String(path);
         }
-        Ok(Some((*id, run)))
+        Ok(Some((id, run)))
     }
 }
 
@@ -111,6 +118,22 @@ fn complete(report: &Value) -> bool {
         && report["success"].is_boolean()
         && report["durationMs"].is_u64()
         && report["entries"].is_array()
+}
+
+impl Workspace {
+    pub(super) fn clear_results(&mut self, index: usize) -> Result<(), String> {
+        let tab = &mut self.tabs[index];
+        if tab.running.is_some() {
+            return Err("Stop the run before clearing its results".into());
+        }
+        tab.results = Results::default();
+        tab.saved_run = None;
+        tab.message = "Ready".into();
+        if let Some(folder) = self.folders.get(&tab.root) {
+            tab.preview_folder(folder, &self.file_filter);
+        }
+        Ok(())
+    }
 }
 
 impl Tab {

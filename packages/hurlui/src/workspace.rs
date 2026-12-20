@@ -173,6 +173,7 @@ pub struct Workspace {
     settings: Settings,
     settings_error: Option<String>,
     folders: HashMap<String, Collection>,
+    missing_roots: HashSet<String>,
     variable_keys: HashMap<String, Vec<String>>,
     scans: HashMap<String, usize>,
     rows: Vec<Row>,
@@ -266,6 +267,7 @@ impl Workspace {
             settings,
             settings_error: error.clone(),
             folders: HashMap::new(),
+            missing_roots: HashSet::new(),
             variable_keys: HashMap::new(),
             scans: HashMap::new(),
             rows: vec![],
@@ -314,15 +316,7 @@ impl Workspace {
             ui.schedule_edits(w, cx);
         })
         .detach();
-        for path in ui.settings.variable_files.keys() {
-            match collection::read_variable_file(&ui.core.config_dir, Path::new(path)) {
-                Ok(rows) => {
-                    ui.variable_keys
-                        .insert(path.clone(), rows.into_iter().map(|v| v.name).collect());
-                }
-                Err(error) => ui.error = Some(error),
-            }
-        }
+        ui.load_variable_files();
         ui.refresh_rows(cx);
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
@@ -421,7 +415,28 @@ impl Workspace {
     }
 
     fn refresh_rows(&mut self, cx: &mut Context<Self>) {
-        let (rows, filter) = model::rows(&self.settings, &self.folders);
+        let missing: Vec<_> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| {
+                let Document::Missing(_, target) = tab.document else {
+                    return None;
+                };
+                if tab.root == tab.path {
+                    return None;
+                }
+                let path = Path::new(&tab.path);
+                Some(Row {
+                    root: tab.root.clone(),
+                    path: tab.path.clone(),
+                    text: path.strip_prefix(&tab.root).ok()?.display().to_string(),
+                    method: None,
+                    depth: 1,
+                    target,
+                })
+            })
+            .collect();
+        let (rows, filter) = model::rows(&self.settings, &self.folders, &missing);
         self.file_filter = filter;
         // A newly created file only appears once its asynchronous scan has finished.
         if let Some(selected) = &self.selected
@@ -568,14 +583,19 @@ impl Workspace {
         self.scans.insert(path.clone(), id);
         let core = self.core.clone();
         let root = path.clone();
-        let task = cx.background_spawn(async move { core.scan(&root) });
+        let task = cx.background_spawn(async move {
+            let result = core.scan(&root);
+            let missing = result.is_err() && matches!(Path::new(&root).try_exists(), Ok(false));
+            (result, missing)
+        });
         cx.spawn_in(window, async move |this, cx| {
-            let result = task.await;
+            let (result, missing) = task.await;
             let _ = this.update_in(cx, |ui, window, cx| {
                 if ui.scans.get(&path) != Some(&id) {
                     return;
                 }
                 ui.scans.remove(&path);
+                ui.missing_roots.remove(&path);
                 match result {
                     Ok(folder) => {
                         if let Err(e) = ui.core.watch(&path) {
@@ -592,7 +612,11 @@ impl Workspace {
                     }
                     Err(e) => {
                         ui.folders.remove(&path);
-                        ui.error = Some(e);
+                        if missing {
+                            ui.missing_roots.insert(path.clone());
+                        } else {
+                            ui.error = Some(e);
+                        }
                     }
                 }
                 ui.refresh_rows(cx);
@@ -1314,7 +1338,11 @@ impl Workspace {
                     })
             });
         } else {
+            let missing = matches!(tab.document, Document::Missing(..));
             self.remove_tab(index);
+            if missing {
+                self.refresh_rows(cx);
+            }
         }
         cx.notify();
     }
@@ -1365,6 +1393,7 @@ impl Workspace {
             Document::Entry(f) if f.entry.index == 0 => Target::File,
             Document::Entry(f) => Target::Entry(f.entry.index),
             Document::File(_) => Target::File,
+            Document::Missing(_, target) => *target,
             _ => Target::Folder,
         };
         if !tab.root.is_empty() {
@@ -1646,6 +1675,29 @@ impl Workspace {
         }
     }
 
+    fn forget_missing(
+        &mut self,
+        row: &Row,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if row.depth == 0 {
+            return self.apply_operation(row.clone(), Operation::Delete, "", None, w, cx);
+        }
+        for i in (0..self.tabs.len()).rev() {
+            let tab = &self.tabs[i];
+            if tab.root == row.root
+                && tab.path == row.path
+                && matches!(tab.document, Document::Missing(..))
+            {
+                self.remove_tab(i);
+            }
+        }
+        self.settings.expanded.remove(&row.path);
+        self.refresh_rows(cx);
+        Ok(())
+    }
+
     fn prepare_move(
         &mut self,
         source: &Row,
@@ -1753,6 +1805,7 @@ impl Workspace {
                 if row.depth == 0 {
                     self.core.unwatch(&row.root);
                     self.scans.remove(&row.root);
+                    self.missing_roots.remove(&row.root);
                     self.folders.remove(&row.root);
                     for root in &mut self.settings.collections {
                         if root == &row.root {
@@ -1838,6 +1891,7 @@ impl Workspace {
                 } else if row.depth == 0 {
                     self.core.unwatch(&row.root);
                     self.scans.remove(&row.root);
+                    self.missing_roots.remove(&row.root);
                     self.settings.collections.retain(|p| p != &row.root);
                     self.folders.remove(&row.root);
                 } else {

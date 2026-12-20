@@ -20,6 +20,8 @@ pub struct Settings {
     pub prefs: Preferences,
     /// Absolute file path -> private folder, or None for a global file.
     pub variable_files: BTreeMap<String, Option<String>>,
+    #[serde(skip)]
+    pub missing_variables: HashSet<String>,
     pub hidden_variable_files: HashSet<String>,
     pub selected_variables: Vec<String>,
     pub expanded: HashMap<String, bool>,
@@ -222,7 +224,7 @@ impl Settings {
     }
 
     pub fn variable_available(&self, root: &str, target: &str, file: &str) -> bool {
-        if self.hidden_variable_files.contains(file) {
+        if self.hidden_variable_files.contains(file) || self.missing_variables.contains(file) {
             return false;
         }
         if matches!(self.variable_files.get(file), Some(None)) {
@@ -419,7 +421,11 @@ impl FileFilter {
     }
 }
 
-pub fn rows(settings: &Settings, folders: &HashMap<String, Collection>) -> (Vec<Row>, FileFilter) {
+pub fn rows(
+    settings: &Settings,
+    folders: &HashMap<String, Collection>,
+    missing: &[Row],
+) -> (Vec<Row>, FileFilter) {
     let mut rows = Vec::new();
     let search = settings.filter.trim();
     let search = if search.is_empty() {
@@ -473,13 +479,21 @@ pub fn rows(settings: &Settings, folders: &HashMap<String, Collection>) -> (Vec<
                     .collect();
                 paths.insert(root.clone(), files);
             }
+            // History rows are never runnable, even when they match the filter.
+            for row in missing.iter().filter(|row| &row.root == root) {
+                if (matched || search.as_ref().is_some_and(|re| re.is_match(&row.path)))
+                    && !rows[first..].iter().any(|r| r.path == row.path)
+                {
+                    rows.push(row.clone());
+                }
+            }
         }
+    }
+    if settings.hide_files && (search.is_some() || !missing.is_empty()) {
+        rows.retain(|r| r.target == Target::Folder);
     }
     if search.is_none() {
         return (rows, FileFilter::All);
-    }
-    if settings.hide_files {
-        rows.retain(|r| r.target == Target::Folder);
     }
     (rows, FileFilter::Matching(paths))
 }

@@ -115,7 +115,10 @@ impl Tab {
             Document::Options(_) => Some(Key::Options(self.path.clone())),
             Document::Environment { .. } => Some(Key::Environment(self.path.clone())),
             Document::Preferences { .. } => Some(Key::Preferences),
-            Document::Runner | Document::Search | Document::VariableFiles => None,
+            Document::Missing(..)
+            | Document::Runner
+            | Document::Search
+            | Document::VariableFiles => None,
         }
     }
 
@@ -130,7 +133,10 @@ impl Tab {
                 options: prefs.options.clone(),
                 verbosity: prefs.verbosity.clone(),
             },
-            Document::Runner | Document::Search | Document::VariableFiles => {
+            Document::Missing(..)
+            | Document::Runner
+            | Document::Search
+            | Document::VariableFiles => {
                 unreachable!("not an editable document")
             }
         }
@@ -188,7 +194,10 @@ impl Tab {
                 }
                 Version::Environment(values)
             }
-            Document::Runner | Document::Search | Document::VariableFiles => {
+            Document::Missing(..)
+            | Document::Runner
+            | Document::Search
+            | Document::VariableFiles => {
                 unreachable!("not an editable document")
             }
         })

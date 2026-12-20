@@ -298,15 +298,24 @@ Les fichiers, requêtes enregistrées, runners et outils (**Preferences**, **Opt
 **Variable files** et **Search folders**) retrouvent leur ordre et l'onglet actif.
 Une requête est repérée par son numéro dans le fichier actuel : si les entrées
 ont été réordonnées entre deux sessions, vérifier la requête avant l'envoi.
-Les fichiers manquants et entrées disparues n'empêchent pas les autres onglets
-de s'ouvrir. Les saisies non appliquées et les résultats de recherche ne sont
-pas restaurés.
+Les fichiers et dossiers mémorisés qui ne sont plus à leur emplacement
+apparaissent barrés. Au survol, l'infobulle indique le chemin attendu et
+une croix permet de retirer la référence sans rien supprimer sur le disque.
+Le même principe s'applique aux fichiers de variables : tant qu'ils manquent,
+ils ne sont pas utilisés. Les requêtes dont le numéro n'existe plus ne sont
+pas rouvertes. Les saisies non appliquées et les résultats de recherche ne
+sont pas restaurés.
 
 Chaque onglet fichier, requête ou runner encore ouvert retrouve sa **dernière
 exécution complète**, réussie ou non, sans renvoyer de requête. Un arrêt ou
-une exécution partielle ne remplace pas ce résultat. Fermer l'onglet supprime
-son résultat enregistré. Sans résultat, le runner affiche les fichiers filtrés
-à l'état **Ready**.
+une exécution partielle ne remplace pas ce résultat. Fermer l'onglet ou
+effacer ses résultats supprime son résultat enregistré.
+
+La gomme **Clear results**, à droite de **Run** ou **Send**, vide la réponse
+et retire la pastille de résultat sans modifier le fichier ni la requête.
+Elle est désactivée pendant l'exécution ou s'il n'y a rien à effacer.
+Le runner retrouve les fichiers du filtre actuel à l'état **Ready** et
+conserve son mode d'exécution.
 
 Les rapports et réponses sont enregistrés après masquage dans `runs/`, séparément
 de `state.json`, dans le répertoire de configuration. Ces données ne sont pas
@@ -350,7 +359,7 @@ Les résultats restent dans le runner.
 La sélection reste stable pendant que les fichiers suivants s'exécutent.
 **Stop** interrompt le fichier en cours et marque les fichiers restants
 **Skipped**. Les résultats restent disponibles jusqu'à la prochaine exécution
-du dossier ou la fermeture de son onglet.
+du dossier, à leur effacement ou à la fermeture de l'onglet.
 
 ### Recherche dans les dossiers
 
@@ -496,8 +505,12 @@ comme `{toto}` sera envoyée telle quelle. Utiliser `{{toto}}` pour substituer
 la variable. Hurl UI ne modifie pas la requête.
 
 À la fin d'une exécution, une pastille verte ou rouge juste après le titre de
-l'onglet indique le résultat. Le survol donne le nombre de requêtes réussies
-ou en échec, sans compter les redirections comme des tests supplémentaires.
+l'onglet indique le résultat. Au survol, elle pulse doucement et indique le
+nombre de requêtes réussies ou en échec, sans compter les redirections comme
+des tests supplémentaires. Maintenir le bouton gauche sur la pastille
+pendant **500 ms** efface les résultats de cet onglet uniquement, sans
+changer d'onglet actif. Relâcher avant ce délai ou sortir de la pastille
+annule l'action. La gomme **Clear results** reste accessible en un clic.
 
 Le bouton **{ }** (**Manage variable files**) à gauche du sélecteur ouvre la vue de gestion.
 **New variable file** permet de nommer le fichier et de choisir où l'enregistrer ;
@@ -599,9 +612,9 @@ remplacent pas un essai sur écran avec les pilotes de la plateforme cible.
 
 ### Régressions visuelles sous Linux
 
-Le test graphique utilise le moteur de rendu GPUI hors écran avec Mesa
+Les tests graphiques utilisent le moteur de rendu GPUI hors écran avec Mesa
 Lavapipe et les polices DejaVu (`mesa-vulkan-drivers` et `fonts-dejavu-core`
-sous Ubuntu). Il s'exécute séparément, sans serveur graphique :
+sous Ubuntu). Ils s'exécutent séparément, sans serveur graphique :
 
 ```sh
 export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
@@ -609,10 +622,11 @@ test -f "$VK_ICD_FILENAMES"
 cargo +1.100.0 test --locked --manifest-path packages/hurlui/Cargo.toml visual_regression -- --ignored --nocapture
 ```
 
-Les [références](tests/screenshots) couvrent la palette sombre en 1280×800
-et l'accueil clair en 800×480. Une image vide ou de mauvaise taille échoue.
+Les [références](tests/screenshots) couvrent notamment les vues fichier,
+requête, runner et la restauration des éléments manquants. Voir la
+[matrice des tests](tests/README.md). Une image vide ou de mauvaise taille échoue.
 Le test échoue aussi si au moins 0,5 % des pixels présentent un écart supérieur
 à 24 sur un canal RVB. Examiner `tests/screenshots/actual/` (publié par la CI en
 cas d'échec). Pour une modification visuelle voulue, relancer la commande
-`cargo` avec le préfixe `HURLUI_UPDATE_SCREENSHOTS=1`, contrôler les deux PNG
+`cargo` avec le préfixe `HURLUI_UPDATE_SCREENSHOTS=1`, contrôler les PNG modifiés
 puis relancer sans ce préfixe.

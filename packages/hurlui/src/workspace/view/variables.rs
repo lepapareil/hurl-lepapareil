@@ -1,6 +1,7 @@
 use super::{
     BadgeTone, ButtonState, Cx, Document, IconName, TestSupportExt, Tooltip, Workspace, badge,
-    basename, button, caption, clickable, column, confirm_footer, editor, line, mode_button, tool,
+    basename, button, caption, clickable, column, confirm_footer, editor, line, missing_hint,
+    missing_item, mode_button, tool,
 };
 use gpui_kit::component::button::{ButtonGroup, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
@@ -54,6 +55,22 @@ impl Picker {
             .ancestors()
             .find(|p| p.is_absolute() && p.is_dir())
             .map_or(Self::Folder, |dir| Self::FolderAt(dir.to_owned()))
+    }
+}
+
+#[test]
+fn browse_starts_in_the_nearest_existing_absolute_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let nested = dir.path().join("test data");
+    std::fs::create_dir(&nested).unwrap();
+    let file = nested.join("dev.env");
+    std::fs::write(&file, "mode=test\n").unwrap();
+    for path in [nested.clone(), nested.join("new/subfolder"), file] {
+        let picker = Picker::folder(&format!("  {}  ", path.display()));
+        assert!(matches!(picker, Picker::FolderAt(folder) if folder == nested));
+    }
+    for path in ["", "  ", "relative/path"] {
+        assert!(matches!(Picker::folder(path), Picker::Folder));
     }
 }
 
@@ -352,13 +369,30 @@ impl Workspace {
                             .w(px(340.))
                             .overflow_y_scroll();
                         let mut any = false;
-                        for (path, _) in ui.variable_files() {
+                        for (i, (path, _)) in ui.variable_files().into_iter().enumerate() {
                             let available = ui.variable_applies(root, target, runner, &path);
                             any = true;
                             let rank = active.iter().position(|p| **p == path);
                             let name = basename(&path).to_owned();
                             let label = path.clone();
                             let workspace = workspace.clone();
+                            if ui.settings.missing_variables.contains(&path) {
+                                choices = choices.child(missing_item(
+                                    ("forget-choice", i),
+                                    name,
+                                    missing_hint(&path, false),
+                                    cx,
+                                    cx.listener(move |popover, _, w, cx| {
+                                        popover.dismiss(w, cx);
+                                        workspace.update(cx, |ui, cx| {
+                                            ui.perform(w, cx, |ui, _, _| {
+                                                ui.remove_variables(&path, false)
+                                            });
+                                        });
+                                    }),
+                                ));
+                                continue;
+                            }
                             choices = choices.child(
                                 column()
                                     .gap_0()
@@ -439,6 +473,17 @@ impl Workspace {
                     d.child("Create or open a .env file to get started.")
                 })
                 .children(files.into_iter().enumerate().map(|(i, (path, scope))| {
+                    if self.settings.missing_variables.contains(&path) {
+                        return row().child(missing_item(
+                            ("forget-variable", i),
+                            basename(&path).to_owned(),
+                            missing_hint(&path, false),
+                            cx,
+                            cx.listener(move |ui, _, w, cx| {
+                                ui.perform(w, cx, |ui, _, _| ui.remove_variables(&path, false));
+                            }),
+                        ));
+                    }
                     let selected = self.tabs[self.active].path == path;
                     let open_dialog = |action| {
                         let path = path.clone();
