@@ -587,6 +587,12 @@ pub fn option_values(editor: &Code, inputs: &Inputs) -> Result<Options, String> 
     Ok(values)
 }
 
+pub fn automatic_hurl_path() -> String {
+    hurlui_core::runner::locate("hurl", "")
+        .map(|path| format!("{} (automatic)", path.display()))
+        .unwrap_or_else(|| "Path to hurl (not found)".into())
+}
+
 impl Document {
     pub fn preferences(
         prefs: &Preferences,
@@ -595,7 +601,7 @@ impl Document {
         cx: &mut Context<Workspace>,
     ) -> Result<Self, String> {
         Ok(Self::Preferences {
-            path: dirty.input(&prefs.hurl_path, "Path to hurl (automatic)", window, cx),
+            path: dirty.input(&prefs.hurl_path, &automatic_hurl_path(), window, cx),
             args: dirty.input(&prefs.extra_args, "Extra arguments", window, cx),
             verbosity: prefs.verbosity.clone(),
             options: dirty.editor(

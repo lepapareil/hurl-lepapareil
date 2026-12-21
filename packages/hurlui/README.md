@@ -84,22 +84,38 @@ Windows. Ce contrôle ne teste pas le pilote graphique.
 
 ## Utilisation
 
-1. **Open folder** ouvre un ou plusieurs dossiers. **New folder** dans la barre du haut crée
-   un dossier dans le répertoire parent choisi. Le filtre porte sur les chemins,
+1. Dans la barre du haut, survoler les icônes pour afficher leurs noms.
+   **Open folder** ouvre un ou plusieurs dossiers. **Create folder** (dossier avec
+   un `+`) crée un dossier dans le répertoire parent choisi. Si une racine ouverte
+   contient déjà le dossier ajouté, Hurl UI déplie la branche correspondante au lieu
+   d'ajouter une seconde racine. Par exemple, si `/tmp` est ouvert, `/tmp/test`
+   apparaît sous `/tmp`.
+   **Search Hurls folders** (dossier avec une loupe) ouvre une boîte de dialogue
+   sans changer d'onglet. Choisir une racine puis cocher les dossiers contenant des
+   fichiers `.hurl`. **Import** les ouvre avec leurs sous-dossiers sans copier les
+   fichiers. Les dossiers déjà couverts par une racine ouverte sont cochés et désactivés.
+   Le filtre porte sur les chemins,
    les noms, les méthodes et les URL. Par défaut, le filtre recherche du texte
    littéral. Activer **`.*`** pour utiliser une expression régulière, par
    exemple `^(users|orders)$` pour sélectionner deux dossiers et leur contenu.
    Les deux modes ignorent la casse. Une expression invalide est signalée
    sous le champ et bloque l'exécution des dossiers.
+   Le bouton **~~abc~~**, à droite de **`.*`**, isole les fichiers et dossiers manquants de
+   l'historique, en gardant leurs dossiers parents pour les situer.
+   Il se combine au texte ou à la regex. Dans ce mode, le runner de dossier
+   n'a aucun fichier à exécuter.
    `Ctrl+P` place le curseur dans le filtre ;
    `Entrée` ouvre la première requête visible ou, à défaut, le premier fichier.
    **Refresh** relit l'arborescence.
 2. Dans **Folders**, survoler une ligne pour remplacer l'icône du dossier, du
    fichier ou le badge HTTP de la requête par **Run**. Les autres actions apparaissent à droite sans décaler
    le début du nom. Survoler un nom pour lire le chemin complet.
-   **New file** et **New folder** créent un élément dans le dossier de la ligne.
-   **Rename**, **Options** et **Reveal in file manager** sont disponibles pour
-   les dossiers et les fichiers. Sur une racine, **Close folder** retire le
+   **New file** et **New subfolder** créent un élément dans le dossier de la ligne.
+   **Rename** et **Reveal in file manager** sont disponibles pour les dossiers
+   et les fichiers. Seuls les dossiers proposent **Options** dans l'arborescence.
+   Pour une requête, modifier la section `[Options]` du texte Hurl ou l'onglet
+   **Options** du formulaire : ces deux vues écrivent dans le fichier `.hurl`.
+   Sur une racine, **Close folder** retire le
    dossier de la liste après confirmation, sans l'effacer du disque.
    **Delete** ouvre une boîte de dialogue qui précise la cible : requête,
    fichier et ses options, ou sous-dossier et tout son contenu. **Cancel**
@@ -123,8 +139,9 @@ Windows. Ce contrôle ne teste pas le pilote graphique.
    d'exécution. Cliquer sur un fichier ouvre l'éditeur. Le chevron déplie
    ou replie la ligne sans ouvrir d'onglet. Les onglets reprennent les icônes
    de l'arborescence : dossier pour le runner, fichier pour l'éditeur brut,
-   méthode HTTP sur fond bleu clair pour une requête. Les badges de méthode
-   utilisent le même bleu dans l'arborescence, les onglets et le runner.
+   méthode HTTP pour une requête. Chaque méthode proposée a sa propre couleur,
+   reprise par le point du formulaire et les badges de l'arborescence, des onglets
+   et du runner. Le rouge et le vert restent réservés aux résultats.
    Un trait fin sépare les racines
    ouvertes, même lorsqu'elles portent le même nom. Pour parcourir une longue liste,
    faire glisser la barre de défilement à droite de l'arborescence.
@@ -132,7 +149,7 @@ Windows. Ce contrôle ne teste pas le pilote graphique.
    sont dépliés sans modifier l'état enregistré de l'arborescence.
    Cliquer sur une entrée pour ouvrir son formulaire. Le champ de méthode
    propose une liste et accepte aussi la saisie libre. Les actions **Import cURL**,
-   **Duplicate request**, **Options**, **Reveal in file manager** et **Delete**
+   **Duplicate request**, **Reveal in file manager** et **Delete**
    sont accessibles au survol, sans ouvrir la requête au préalable.
    Dans **Import cURL**, coller la commande dans la boîte de dialogue, puis
    cliquer sur **Import**. Les lignes continuées par `\` sont acceptées.
@@ -163,9 +180,10 @@ Windows. Ce contrôle ne teste pas le pilote graphique.
    et des préférences, sinon le nombre de processeurs disponibles. Les requêtes
    d'un même fichier restent ordonnées. Les résultats conservent l'ordre
    des fichiers, même si leurs réponses arrivent dans le désordre.
-   Plusieurs onglets peuvent s'exécuter en parallèle. Le bouton animé et
-   l'horloge bleus indiquent une exécution en
-   cours. Les badges et le bandeau de réponse affichent le résultat en blanc
+   Plusieurs onglets peuvent s'exécuter en parallèle. Le bouton animé indique
+   une exécution en cours. Dans l'onglet, une horloge bleue remplace l'icône
+   en fondu et s'efface après au moins 500 ms, sans retarder la réponse.
+   Les badges et le bandeau de réponse affichent le résultat en blanc
    sur fond vert bouteille (**Passed**) ou bordeaux (**Failed**). Dans le runner,
    un trait de la même couleur précède le badge de chaque fichier terminé.
    **Stop**, à côté de
@@ -295,11 +313,14 @@ refuse de fermer un onglet dont l'exécution n'est pas terminée.
 Au démarrage, Hurl UI restaure le filtre de **Folders** et son mode **`.*`**,
 puis défile jusqu'à la dernière ligne sélectionnée si elle est encore visible.
 Les fichiers, requêtes enregistrées, runners et outils (**Preferences**, **Options**,
-**Variable files** et **Search folders**) retrouvent leur ordre et l'onglet actif.
+**Variable files** et **Search**) retrouvent leur ordre et l'onglet actif.
 Une requête est repérée par son numéro dans le fichier actuel : si les entrées
 ont été réordonnées entre deux sessions, vérifier la requête avant l'envoi.
-Les fichiers et dossiers mémorisés qui ne sont plus à leur emplacement
-apparaissent barrés. Au survol, l'infobulle indique le chemin attendu et
+Lorsqu'un fichier ou dossier est supprimé en dehors de Hurl UI, il reste
+visible, même s'il n'avait pas d'onglet ouvert. Les fichiers et dossiers
+mémorisés qui ne sont plus à leur emplacement
+apparaissent barrés à leur place dans l'arborescence, dans l'ordre habituel.
+Au survol, l'infobulle indique le chemin attendu et
 une croix permet de retirer la référence sans rien supprimer sur le disque.
 Le même principe s'applique aux fichiers de variables : tant qu'ils manquent,
 ils ne sont pas utilisés. Les requêtes dont le numéro n'existe plus ne sont
@@ -322,7 +343,8 @@ de `state.json`, dans le répertoire de configuration. Ces données ne sont pas
 chiffrées : les réponses peuvent encore contenir des informations privées qui
 ne sont pas déclarées comme secrets.
 
-**Rename** modifie le nom sur disque, y compris celui d'un dossier racine.
+**Rename** et **Duplicate** ouvrent une boîte de dialogue pour saisir le nouveau
+nom. **Rename** modifie le nom sur disque, y compris celui d'un dossier racine.
 Les onglets ouverts, les options et les fichiers de variables suivent le nouveau chemin.
 Fermer d'abord les sous-dossiers ouverts séparément comme racines.
 
@@ -363,7 +385,9 @@ du dossier, à leur effacement ou à la fermeture de l'onglet.
 
 ### Recherche dans les dossiers
 
-Contrairement au filtre de l'arborescence, **Search folders** cherche
+Pour trouver de nouvelles collections, utiliser **Search Hurls folders**.
+Pour chercher du texte, `Ctrl+Maj+F` (**Search file contents** dans la palette)
+ouvre l'onglet **Search** qui cherche
 dans le contenu enregistré des fichiers `.hurl` des dossiers ouverts,
 y compris les dossiers repliés. Saisir du texte puis valider avec `Entrée`.
 La recherche est littérale, sans distinction de casse, et affiche les
@@ -464,7 +488,7 @@ l'indique. Si l'outil manque, un message signale que le texte n'a pas été vér
 
 Utiliser `Ctrl` sous Linux et Windows, `Cmd` sous macOS, sauf pour les suggestions.
 
-Dans la palette, saisir quelques lettres, choisir avec les flèches et valider
+Ouvrir la palette avec `Ctrl+Maj+P`, saisir quelques lettres, choisir avec les flèches et valider
 avec `Entrée`. `Échap` efface le filtre puis ferme la palette si le filtre est
 vide. Les commandes disponibles dépendent de l'onglet actif.
 
@@ -556,12 +580,16 @@ répertoire de configuration du système (`$XDG_CONFIG_HOME` ou `~/.config` sous
 Linux, `%APPDATA%` sous Windows, `~/Library/Application Support` sous macOS).
 `state.json` retient les dossiers, les chemins, portées et sélections de fichiers
 de variables, les préférences,
-l'état de l'arbre (dont le texte du filtre, le mode regex et la sélection)
+l'état de l'arbre (dont le texte du filtre, les modes **`.*`** et **~~abc~~** et la sélection)
 et les références des onglets (type, racine, chemin, numéro de requête, onglet actif).
 Un verrou interdit deux instances sur la même configuration ;
 le deuxième lancement ne ramène pas la première fenêtre au premier plan.
 
 ### Options de hurl
+
+Dans **Preferences**, le champ **Hurl binary** indique le chemin détecté
+automatiquement. Le survol permet de lire le chemin complet. Saisir un chemin
+pour imposer un autre exécutable ou vider le champ pour revenir à la détection.
 
 Dans **Preferences** ou **Options**, saisir une option CLI par ligne, par
 exemple `--insecure` ou `--max-time 30s`. Filtrer le catalogue par nom ou

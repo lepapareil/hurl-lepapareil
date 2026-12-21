@@ -186,6 +186,9 @@ impl Workspace {
 
     pub(super) fn tab_variables(&self, index: usize, cx: &Cx) -> Option<Popover> {
         let tab = &self.tabs[index];
+        if self.path_missing(tab) {
+            return None;
+        }
         let runner = match tab.document {
             Document::File(_) | Document::Entry(_) => false,
             Document::Runner => true,

@@ -717,6 +717,7 @@ impl Workspace {
         let path = report["file"].as_str().ok_or("Missing request file")?;
         let row = Row {
             root: tab.root.clone(),
+            missing: false,
             path: path.into(),
             target: if matches!(tab.document, Document::Runner) {
                 Target::File

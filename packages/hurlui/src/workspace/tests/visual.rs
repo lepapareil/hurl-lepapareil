@@ -24,6 +24,8 @@ fn visual_regression_missing_history() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path().join("Orders");
     fs::create_dir(&root)?;
+    fs::write(root.join("customers.hurl"), "GET https://example.org\n")?;
+    fs::write(root.join("products.hurl"), "POST https://example.org\n")?;
     let root = root.display().to_string();
     let gone = dir.path().join("Archive").display().to_string();
     let mut settings = Settings {
@@ -60,16 +62,13 @@ fn visual_regression_missing_history() -> anyhow::Result<()> {
         platform::current_headless_renderer,
     );
     cx.update(crate::init);
-    let mut workspace = None;
     let handle = cx.open_window(size(px(1100.), px(520.)), |w, cx| {
         let view = cx.new(|cx| Workspace::new(dir.path().to_owned(), w, cx));
-        workspace = Some(view.clone());
         screenshot_fonts(cx);
         cx.new(|cx| Root::new(view, w, cx))
     })?;
     cx.simulate_window_scale_factor_change(handle.into(), 1.);
     cx.run_until_parked();
-    cx.update(|cx| workspace.unwrap().read(cx).core.unwatch(&root));
     cx.update_window(handle.into(), |_, w, cx| {
         w.render_frame(cx);
         w.hover(("tab-title", 1usize), cx);
@@ -79,7 +78,7 @@ fn visual_regression_missing_history() -> anyhow::Result<()> {
     let image = cx.capture_screenshot(handle.into())?;
     compare_screenshot(
         "missing-history-light.png",
-        &image::imageops::crop_imm(&image, 0, 45, 1100, 200).to_image(),
+        &image::imageops::crop_imm(&image, 0, 45, 1100, 250).to_image(),
     )
 }
 
@@ -129,7 +128,6 @@ fn visual_regression_workspace() -> anyhow::Result<()> {
     let ui = ui.unwrap();
     cx.simulate_window_scale_factor_change(handle, 1.);
     cx.run_until_parked();
-    cx.update(|cx| ui.read(cx).core.unwatch(root.to_str().unwrap()));
     let frame = |cx: &mut HeadlessAppContext, millis| -> anyhow::Result<()> {
         cx.run_until_parked();
         cx.advance_clock(Duration::from_millis(millis));
@@ -311,7 +309,7 @@ fn visual_regression_workspace() -> anyhow::Result<()> {
     compare_screenshot("timeline-dark.png", &timeline)?;
 
     cx.update_window(handle, |_, w, cx| {
-        w.click("find-source", cx);
+        w.press("secondary-shift-f", cx);
         w.click("source-query", cx);
         w.input("orders", cx);
     })?;
@@ -332,7 +330,15 @@ fn visual_regression_workspace() -> anyhow::Result<()> {
         w.input("retry", cx);
     })?;
     frame(&mut cx, 350)?;
-    compare_screenshot("preferences-dark.png", &capture(&mut cx)?)?;
+    let mut preferences = capture(&mut cx)?;
+    let binary = cx.update_window(handle, |_, w, _| w.find("binary").bounds())?;
+    // The automatic Hurl path depends on the machine running the test.
+    for y in f32::from(binary.top()) as u32 + 4..f32::from(binary.bottom()) as u32 - 4 {
+        for x in f32::from(binary.left()) as u32 + 6..f32::from(binary.right()) as u32 - 6 {
+            preferences[(x, y)] = preferences[(f32::from(binary.left()) as u32 + 5, y)];
+        }
+    }
+    compare_screenshot("preferences-dark.png", &preferences)?;
     cx.update_window(handle, |_, w, cx| {
         w.click("manage-variables", cx);
         w.hover(("rename-variable", 0usize), cx);
@@ -377,5 +383,63 @@ fn visual_regression_workspace() -> anyhow::Result<()> {
         "open-variables-dark.png",
         &image::imageops::crop_imm(&dialog, 365, 240, 550, 320).to_image(),
     )?;
+    cx.update_window(handle, |_, w, cx| w.click("cancel", cx))?;
+    frame(&mut cx, 350)?;
+    cx.update_window(handle, |_, w, cx| {
+        w.click(("file", 4usize), cx);
+        w.pointer_move(point(px(10.), px(700.)), None, cx);
+    })?;
+    frame(&mut cx, 350)?;
+    let post = capture(&mut cx)?;
+    let (index, bounds) = cx.update_window(handle, |_, w, cx| {
+        let dot = w.find("method-dot").bounds().center();
+        assert_eq!(
+            post[(f32::from(dot.x) as u32, f32::from(dot.y) as u32)].0[..3],
+            [255, 189, 120]
+        );
+        let background = |i: usize| {
+            let badge = w.find(("method-badge", i)).bounds();
+            post[(
+                f32::from(badge.left()) as u32 + 3,
+                f32::from(badge.center().y) as u32,
+            )]
+        };
+        assert_ne!(background(2), background(4));
+        // Fail immediately without sending anything to the network.
+        let index = ui.update(cx, |ui, _| {
+            ui.settings.prefs.hurl_path = dir.path().join("absent").display().to_string();
+            ui.active
+        });
+        let bounds = w.find(("tab-icon", index)).bounds();
+        w.click("run", cx);
+        (index, bounds)
+    })?;
+    let icon = |image: &image::RgbaImage| {
+        image::imageops::crop_imm(
+            image,
+            f32::from(bounds.left()) as u32,
+            f32::from(bounds.top()) as u32,
+            f32::from(bounds.size.width) as u32,
+            f32::from(bounds.size.height) as u32,
+        )
+        .to_image()
+    };
+    frame(&mut cx, 90)?;
+    let halfway = icon(&capture(&mut cx)?);
+    frame(&mut cx, 90)?;
+    let clock = icon(&capture(&mut cx)?);
+    assert_ne!(halfway, icon(&post));
+    assert_ne!(halfway, clock);
+    frame(&mut cx, 320)?;
+    cx.update_window(handle, |_, w, cx| {
+        assert!(ui.read(cx).tabs[index].running.is_none());
+        assert!(w.find(("tab-clock", index)).visible());
+        assert_eq!(w.find(("tab-icon", index)).bounds(), bounds);
+    })?;
+    assert_eq!(icon(&capture(&mut cx)?), clock);
+    frame(&mut cx, 90)?;
+    assert_eq!(icon(&capture(&mut cx)?), halfway);
+    frame(&mut cx, 90)?;
+    assert_eq!(icon(&capture(&mut cx)?), icon(&post));
     Ok(())
 }

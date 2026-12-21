@@ -1,10 +1,11 @@
 mod fit;
+mod folders;
 mod variables;
 
 use self::fit::Fit;
 use super::{
-    ChangeTheme, CloseTab, CopyPath, CopyQuery, Document, FileFilter, FindRequest, FindSource,
-    Open, OpenAction, Operation, Preferences, Prompt, Row, RunMode, Save, SendRequest,
+    ChangeTheme, CloseTab, CopyPath, CopyQuery, Document, FileFilter, FindHurlFolders, FindRequest,
+    FindSource, Open, OpenAction, Operation, Preferences, Row, RunMode, Save, SendRequest,
     ShowCommands, StopRun, Target, ToggleLayout, ToggleSidebar, Workspace, basename, editor,
 };
 use crate::editor::{Dirty, Form, Pair, SECTIONS};
@@ -648,10 +649,24 @@ fn tone(dark: u32, light: u32, cx: &App) -> Hsla {
     rgb(if cx.theme().is_dark() { dark } else { light }).into()
 }
 
+fn method_color(method: &str, cx: &App) -> Hsla {
+    match method.trim().to_ascii_uppercase().as_str() {
+        "GET" => cx.theme().info,
+        "POST" => tone(0xffbd78, 0x994600, cx),
+        "PUT" => tone(0xc3a3ff, 0x6635ac, cx),
+        "PATCH" => tone(0x74d8f5, 0x006584, cx),
+        "DELETE" => tone(0xf0a0ed, 0x93258e, cx),
+        "HEAD" => tone(0xefd577, 0x785b00, cx),
+        "OPTIONS" => tone(0xa7afff, 0x4246a7, cx),
+        _ => cx.theme().muted_foreground,
+    }
+}
+
 fn method_badge(method: &str, cx: &App) -> Div {
-    let blue = cx.theme().info;
+    let color = method_color(method, cx);
     badge(method.to_owned(), BadgeTone::Info, cx)
-        .bg(cx.theme().background.blend(blue.opacity(0.12)))
+        .bg(cx.theme().background.blend(color.opacity(0.12)))
+        .text_color(color)
         .line_height(px(18.))
         .max_w(px(80.))
         .truncate()
@@ -686,6 +701,53 @@ fn object_icon(symbol: IconName, cx: &App) -> Div {
         Icon::new(symbol)
             .size(TREE_INDENT)
             .text_color(cx.theme().muted_foreground),
+    )
+}
+
+fn tab_icon(tab: &super::Tab, i: usize, w: &Window, cx: &App) -> Option<Div> {
+    let icon = match &tab.document {
+        Document::Runner => object_icon(IconName::FolderOpen, cx),
+        Document::File(_) => object_icon(IconName::FileText, cx),
+        Document::Entry(form) => method_badge(&form.method.read(cx).value(), cx),
+        _ => return None,
+    };
+    let Some(clock) = &tab.run_clock else {
+        return Some(icon);
+    };
+    let now = cx.background_executor().now();
+    if clock
+        .fade_out
+        .is_some_and(|end| now >= end + super::RunClock::FADE)
+    {
+        return Some(icon);
+    }
+    let progress = clock.progress(now);
+    if progress < 1. || clock.fade_out.is_some() {
+        w.request_animation_frame();
+    }
+    let opacity = gpui_kit::ease_in_out(progress);
+    // Cross-fade in place so neither the title nor the neighbouring tabs move.
+    Some(
+        div()
+            .relative()
+            .flex_none()
+            .child(icon.opacity(1. - opacity))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .id(("tab-clock", i))
+                    .test_support()
+                    .opacity(opacity)
+                    .child(
+                        Icon::new(IconName::Clock)
+                            .size(TREE_INDENT)
+                            .text_color(cx.theme().info),
+                    ),
+            ),
     )
 }
 
@@ -760,7 +822,14 @@ fn method_field(method: &editor::Field, form: Option<&Form>, cx: &App) -> Div {
         marked(Input::new(method), method.entity_id(), form, cx)
             .id("method")
             .aria_label("Method")
-            .prefix(div().rounded_full().size(px(7.)).bg(cx.theme().info))
+            .prefix(
+                div()
+                    .id("method-dot")
+                    .test_support()
+                    .rounded_full()
+                    .size(px(7.))
+                    .bg(method_color(&method.read(cx).value(), cx)),
+            )
             .suffix(menu),
     )
 }
@@ -819,7 +888,7 @@ fn catalog_item(option: &options::OptionSpec, state: &editor::Code, cx: &Cx) -> 
 
 fn title(op: Operation) -> &'static str {
     match op {
-        Operation::NewRoot => "New folder",
+        Operation::NewRoot => "Create folder",
         Operation::Rename => "Rename",
         Operation::Move => "Move",
         Operation::Clone => "Duplicate",
@@ -2265,7 +2334,6 @@ impl Workspace {
         if tab.edit_key().is_none()
             || focused(&self.search)
             || focused(&self.option_search)
-            || self.prompt.as_ref().is_some_and(|p| focused(&p.input))
             || matches!(&tab.document, Document::Environment { filter, .. } if focused(filter))
         {
             return;
@@ -2302,7 +2370,7 @@ impl Workspace {
         let (title, label, placeholder) = if file {
             ("New file", "File name", "users.hurl")
         } else {
-            ("New folder", "Folder name", "users")
+            ("New subfolder", "Folder name", "users")
         };
         let name = editor::field("", placeholder, w, cx);
         let method = file.then(|| editor::field(&Entry::default().method, "Method", w, cx));
@@ -2698,7 +2766,7 @@ impl Workspace {
             actions.children(
                 [
                     ("new-file", IconName::FilePlus, "New file", true),
-                    ("new-folder", IconName::FolderPlus, "New folder", false),
+                    ("new-folder", IconName::FolderPlus, "New subfolder", false),
                 ]
                 .map(|(id, icon, label, file)| {
                     let parent = row.clone();
@@ -2766,27 +2834,29 @@ impl Workspace {
     }
 
     fn path_actions(row: &Row, i: usize, cx: &Cx) -> Div {
-        let target = row.clone();
         let path = row.path.clone();
         line()
             .flex_none()
             .gap_0()
-            .child(
-                tool(
-                    ("options", i),
-                    IconName::Settings2,
-                    "Options",
-                    cx,
-                    move |ui, w, cx| {
-                        cx.stop_propagation();
-                        ui.options(&target, None, w, cx)?;
-                        ui.prompt = None;
-                        ui.selected = Some(target.clone());
-                        Ok(())
-                    },
+            .when(row.target == Target::Folder, |actions| {
+                let target = row.clone();
+                actions.child(
+                    tool(
+                        ("options", i),
+                        IconName::Settings2,
+                        "Options",
+                        cx,
+                        move |ui, w, cx| {
+                            cx.stop_propagation();
+                            ui.options(&target, None, w, cx)?;
+                            ui.prompt = None;
+                            ui.selected = Some(target.clone());
+                            Ok(())
+                        },
+                    )
+                    .xsmall(),
                 )
-                .xsmall(),
-            )
+            })
             .child(
                 tool(
                     ("reveal", i),
@@ -2829,21 +2899,7 @@ impl Workspace {
                 ui.import_dialog(row.clone(), w, cx);
                 return Ok(());
             }
-            let value = match op {
-                Operation::Rename => basename(&row.path),
-                _ => "",
-            };
-            let input = editor::field(value, "Name", w, cx);
-            input.update(cx, |field, cx| {
-                field.focus(w, cx);
-                field.select_all(w, cx);
-            });
-            ui.prompt = Some(Prompt {
-                op,
-                row: row.clone(),
-                input,
-                snapshot: None,
-            });
+            ui.name_dialog(row.clone(), op, w, cx);
             Ok(())
         });
         if index.is_some() {
@@ -2943,19 +2999,40 @@ impl Workspace {
                             .text_color(cx.theme().muted_foreground),
                     )
                     .cleanable(true)
-                    .suffix(tab_button(
-                        button("filter-regex", ".*", cx, |ui, w, cx| {
-                            ui.settings.regex_mode = !ui.settings.regex_mode;
-                            ui.filter_changed(cx);
-                            ui.search.update(cx, |s, cx| s.focus(w, cx));
-                            Ok(())
-                        })
-                        .ghost()
-                        .tooltip("Use regular expression")
-                        .accessibility_label("Use regular expression"),
-                        self.settings.regex_mode,
-                        cx,
-                    ))
+                    .suffix(
+                        line()
+                            .gap_0()
+                            .child(tab_button(
+                                button("filter-regex", ".*", cx, |ui, w, cx| {
+                                    ui.settings.regex_mode = !ui.settings.regex_mode;
+                                    ui.filter_changed(cx);
+                                    ui.search.update(cx, |s, cx| s.focus(w, cx));
+                                    Ok(())
+                                })
+                                .ghost()
+                                .tooltip("Use regular expression")
+                                .accessibility_label("Use regular expression"),
+                                self.settings.regex_mode,
+                                cx,
+                            ))
+                            .child(tab_button(
+                                action("filter-missing", cx, |ui, w, cx| {
+                                    ui.settings.missing_only = !ui.settings.missing_only;
+                                    ui.filter_changed(cx);
+                                    ui.search.update(cx, |s, cx| {
+                                        s.set_placeholder(ui.settings.filter_hint(), w, cx);
+                                        s.focus(w, cx);
+                                    });
+                                    Ok(())
+                                })
+                                .ghost()
+                                .child(div().text_xs().line_through().child("abc"))
+                                .tooltip("Show only missing files and folders")
+                                .accessibility_label("Show only missing files and folders"),
+                                self.settings.missing_only,
+                                cx,
+                            )),
+                    )
                     .aria_label(self.settings.filter_hint()),
             )
             .when_some(
@@ -2978,11 +3055,15 @@ impl Workspace {
                 },
             )
             .when(
-                filtering && !self.rows.is_empty() && self.rows.iter().all(|row| row.depth == 0),
+                filtering
+                    && (self.settings.missing_only || !self.rows.is_empty())
+                    && self.rows.iter().all(|row| row.depth == 0 && !row.missing),
                 |panel| {
                     panel.child(
                         caption(
-                            if self.settings.hide_files {
+                            if self.settings.missing_only {
+                                "No missing items found"
+                            } else if self.settings.hide_files {
                                 "No matching folders"
                             } else {
                                 "No matching files or requests"
@@ -3001,20 +3082,13 @@ impl Workspace {
                         range
                             .map(|i| {
                                 let row = &ui.rows[i];
-                                let missing_root =
-                                    row.depth == 0 && ui.missing_roots.contains(&row.root);
-                                if missing_root
-                                    || ui.tabs.iter().any(|t| {
-                                        t.root == row.root
-                                            && t.path == row.path
-                                            && matches!(t.document, Document::Missing(..))
-                                    })
-                                {
+                                if row.missing {
                                     let row = row.clone();
-                                    let label = if missing_root {
-                                        basename(&row.path).to_owned()
+                                    let label = row.text.clone();
+                                    let symbol = if row.target == Target::Folder {
+                                        IconName::Folder
                                     } else {
-                                        row.text.clone()
+                                        IconName::FileText
                                     };
                                     return div()
                                         .id(("file", i))
@@ -3022,20 +3096,32 @@ impl Workspace {
                                         .aria_label(label.clone())
                                         .w_full()
                                         .h(px(30.))
-                                        .pl(px(6.) + indent_step * row.depth as f32)
+                                        .pl(px(6.)
+                                            + (indent_step * row.depth as f32).min(max_indent)
+                                            + TREE_INDENT)
                                         .pr(px(17.))
-                                        .child(missing_item(
-                                            ("forget-item", i),
-                                            label,
-                                            missing_hint(&row.path, row.target == Target::Folder),
-                                            cx,
-                                            cx.listener(move |ui, _, w, cx| {
-                                                cx.stop_propagation();
-                                                ui.perform(w, cx, |ui, w, cx| {
-                                                    ui.forget_missing(&row, w, cx)
-                                                });
-                                            }),
-                                        ));
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(object_icon(symbol, cx))
+                                        .child(
+                                            missing_item(
+                                                ("forget-item", i),
+                                                label,
+                                                missing_hint(
+                                                    &row.path,
+                                                    row.target == Target::Folder,
+                                                ),
+                                                cx,
+                                                cx.listener(move |ui, _, w, cx| {
+                                                    cx.stop_propagation();
+                                                    ui.perform(w, cx, |ui, w, cx| {
+                                                        ui.forget_missing(&row, w, cx)
+                                                    });
+                                                }),
+                                            )
+                                            .flex_1(),
+                                        );
                                 }
                                 let active = ui.selected.as_ref().is_some_and(|s| {
                                     s.root == row.root
@@ -3165,8 +3251,8 @@ impl Workspace {
                                         })
                                         .on_drop(
                                             cx.listener(move |ui, source: &Row, w, cx| {
-                                                ui.perform(w, cx, |ui, w, cx| {
-                                                    ui.prepare_move(source, &target, w, cx)
+                                                ui.perform(w, cx, |ui, _, _| {
+                                                    ui.prepare_move(source, &target)
                                                 });
                                             }),
                                         )
@@ -3553,6 +3639,15 @@ impl Workspace {
                         }),
                 );
         };
+        if let Some(target) = self.missing_target(tab) {
+            return column()
+                .flex_1()
+                .p_3()
+                .items_center()
+                .justify_center()
+                .text_color(cx.theme().muted_foreground)
+                .child(missing_hint(&tab.path, target == Target::Folder));
+        }
         let runnable = matches!(
             tab.document,
             Document::Entry(_) | Document::File(_) | Document::Runner
@@ -3746,13 +3841,7 @@ impl Workspace {
         let response_below = vertical || (stacked && tab.assist.is_some());
         let mut body = column().flex_1().p_3();
         match &tab.document {
-            Document::Missing(_, target) => {
-                return body
-                    .items_center()
-                    .justify_center()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(missing_hint(&tab.path, *target == Target::Folder));
-            }
+            Document::Missing(..) => unreachable!("handled before building the toolbar"),
             Document::Search => return self.source_view(cx),
             Document::VariableFiles => return self.variable_files_view(cx),
             Document::File(state) => {
@@ -3875,7 +3964,16 @@ impl Workspace {
                     } => {
                         config = config
                             .child("Hurl binary")
-                            .child(Input::new(path).id("binary").aria_label("Hurl binary"))
+                            .child(
+                                div()
+                                    .id("binary-path")
+                                    .when(path.read(cx).value().is_empty(), |d| {
+                                        d.tooltip(|w, cx| {
+                                            Tooltip::new(editor::automatic_hurl_path()).build(w, cx)
+                                        })
+                                    })
+                                    .child(Input::new(path).id("binary").aria_label("Hurl binary")),
+                            )
                             .child("Extra arguments")
                             .child(Input::new(args).id("args").aria_label("Extra arguments"))
                             .child(line().flex_wrap().child("Verbosity").children(
@@ -4108,8 +4206,13 @@ impl Workspace {
         let mut commands: Vec<(&str, IconName, Box<dyn Action>)> = vec![
             ("Find request", IconName::Search, Box::new(FindRequest)),
             (
-                "Search folders",
+                folders::SEARCH_TITLE,
                 IconName::FolderSearch,
+                Box::new(FindHurlFolders),
+            ),
+            (
+                "Search file contents",
+                IconName::Search,
                 Box::new(FindSource),
             ),
             ("Open folder", IconName::FolderOpen, Box::new(Open)),
@@ -4301,7 +4404,6 @@ impl Render for Workspace {
         let padding = gpui_kit::component::window_paddings(window);
         let inner_width =
             window.viewport_size().width - FRAME_INSET * 2. - padding.left - padding.right;
-        let compact = inner_width < px(960.);
         let theme = match self.settings.prefs.theme.as_str() {
             "dark" => IconName::Moon,
             _ => IconName::Sun,
@@ -4366,43 +4468,33 @@ impl Render for Workspace {
                 )
                 .ghost(),
             )
-            .child(
-                tool(
-                    "open",
-                    IconName::FolderOpen,
-                    "Open folder",
-                    cx,
-                    |ui, w, cx| {
-                        ui.open(w, cx);
-                        Ok(())
-                    },
-                )
-                .when(!compact, |b| b.label("Open folder")),
-            )
-            .child(
-                tool("new-root", IconName::Plus, "New folder", cx, |ui, w, cx| {
-                    ui.pick_folder(true, w, cx);
-                    Ok(())
-                })
-                .when(!compact, |b| b.label("New folder")),
-            )
             .child(tool(
-                "find-source",
-                IconName::FolderSearch,
-                "Search folders",
+                "open",
+                IconName::FolderOpen,
+                "Open folder",
                 cx,
                 |ui, w, cx| {
-                    ui.find_source(w, cx);
+                    ui.open(w, cx);
                     Ok(())
                 },
             ))
             .child(tool(
-                "commands",
-                IconName::Command,
-                "Command palette",
+                "new-root",
+                IconName::FolderPlus,
+                "Create folder",
                 cx,
                 |ui, w, cx| {
-                    ui.commands(w, cx);
+                    ui.pick_folder(true, w, cx);
+                    Ok(())
+                },
+            ))
+            .child(tool(
+                "search-hurl-folders",
+                IconName::FolderSearch,
+                folders::SEARCH_TITLE,
+                cx,
+                |ui, w, cx| {
+                    ui.search_folders_dialog(w, cx);
                     Ok(())
                 },
             ));
@@ -4497,58 +4589,21 @@ impl Render for Workspace {
         let accepts = |slot: usize| dragged.is_some_and(|from| slot != from && slot != from + 1);
         let mut body = column().size_full().gap_0();
         if let Some(prompt) = &self.prompt {
-            let moving = prompt.op == Operation::Move;
-            let label = title(prompt.op);
-            let target = &prompt.row.text;
+            let contents = if prompt.row.target == Target::Folder {
+                "and all contents"
+            } else {
+                "and its options"
+            };
             body = body.child(
                 line()
                     .p_2()
                     .flex_none()
                     .bg(cx.theme().ring.opacity(0.08))
-                    .when(!moving, |r| {
-                        r.child(
-                            div()
-                                .max_w(relative(0.45))
-                                .truncate()
-                                .child(format!("{label}: {target}")),
-                        )
-                    })
-                    .when(moving, |r| {
-                        let contents = if prompt.row.target == Target::Folder {
-                            "and all contents"
-                        } else {
-                            "and its options"
-                        };
-                        r.child(div().flex_1().text_xs().child(format!(
-                            "Move {} {contents} to {}?",
-                            prompt.row.path,
-                            prompt.snapshot.as_deref().unwrap_or_default()
-                        )))
-                    })
-                    .when(!moving, |r| {
-                        r.child(
-                            div()
-                                .flex_1()
-                                .child(Input::new(&prompt.input).id("prompt").aria_label(label)),
-                        )
-                    })
-                    .child(
-                        button(
-                            "confirm",
-                            if moving {
-                                "Move"
-                            } else if prompt.op == Operation::Rename {
-                                "Rename"
-                            } else if prompt.op == Operation::NewRoot {
-                                "Create"
-                            } else {
-                                "Apply"
-                            },
-                            cx,
-                            Workspace::apply,
-                        )
-                        .primary(),
-                    )
+                    .child(div().flex_1().text_xs().child(format!(
+                        "Move {} {contents} to {}?",
+                        prompt.row.path, prompt.destination
+                    )))
+                    .child(button("confirm", "Move", cx, Workspace::apply).primary())
                     .child(button("dismiss", "Cancel", cx, |ui, _, _| {
                         ui.prompt = None;
                         Ok(())
@@ -4610,14 +4665,7 @@ impl Render for Workspace {
                             })
                             .children(self.tabs.iter().enumerate().rev().map(|(i, tab)| {
                                 let active = i == self.active;
-                                let icon = match &tab.document {
-                                    Document::Runner => Some(object_icon(IconName::FolderOpen, cx)),
-                                    Document::File(_) => Some(object_icon(IconName::FileText, cx)),
-                                    Document::Entry(form) => {
-                                        Some(method_badge(&form.method.read(cx).value(), cx))
-                                    }
-                                    _ => None,
-                                };
+                                let icon = tab_icon(tab, i, window, cx);
                                 let label = basename(&tab.title).to_owned();
                                 let request_name = match &tab.document {
                                     Document::Entry(form) => form.entry.name(),
@@ -4628,15 +4676,20 @@ impl Render for Workspace {
                                 } else {
                                     request_name
                                 };
-                                let missing = matches!(tab.document, Document::Missing(..));
-                                let title = if let Document::Missing(_, target) = tab.document {
+                                let target = self.missing_target(tab);
+                                let missing = target.is_some();
+                                let title = if let Some(target) = target {
                                     missing_hint(&tab.path, target == Target::Folder)
                                 } else {
                                     tab.title.clone()
                                 };
                                 let close_hint =
                                     missing.then(|| format!("{title}. Remove from history"));
-                                let status = tab.results.test_status();
+                                let status = if missing {
+                                    None
+                                } else {
+                                    tab.results.test_status()
+                                };
                                 let tab_button = action(("tab", i), cx, move |ui, _, _| {
                                     ui.active = i;
                                     ui.sync_selection();
@@ -4645,9 +4698,6 @@ impl Render for Workspace {
                                 .ghost()
                                 .when(status.is_some(), |b| b.pr_0())
                                 .aria_selected(active)
-                                .when(tab.running.is_some(), |b| {
-                                    b.icon(Icon::new(IconName::Clock).text_color(cx.theme().info))
-                                })
                                 .accessibility_label(label.clone())
                                 .when(tab.save_error.is_some(), |b| {
                                     b.child(div().size(px(7.)).rounded_full().bg(cx.theme().danger))
@@ -4845,6 +4895,9 @@ impl Render for Workspace {
                 cx.notify();
             }))
             .on_action(cx.listener(|ui, _: &FindRequest, w, cx| ui.find_request(w, cx)))
+            .on_action(
+                cx.listener(|ui, _: &FindHurlFolders, w, cx| ui.search_folders_dialog(w, cx)),
+            )
             .on_action(cx.listener(|ui, _: &FindSource, w, cx| ui.find_source(w, cx)))
             .on_action(
                 cx.listener(|ui, _: &Preferences, w, cx| ui.perform(w, cx, Self::preferences)),

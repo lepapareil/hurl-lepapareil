@@ -91,6 +91,7 @@ impl SavedTab {
         };
         let row = Row {
             path: self.path.clone(),
+            missing,
             root: self.root.clone(),
             target,
             method: None,

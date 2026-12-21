@@ -13,9 +13,12 @@ pub type Options = Map<String, Value>;
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     pub collections: Vec<String>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub missing_items: HashMap<String, HashMap<String, Target>>,
     pub open_tabs: Vec<SavedTab>,
     pub filter: String,
     pub regex_mode: bool,
+    pub missing_only: bool,
     pub selection: Option<SavedSelection>,
     pub prefs: Preferences,
     /// Absolute file path -> private folder, or None for a global file.
@@ -88,8 +91,18 @@ impl Default for Preferences {
 }
 
 impl Settings {
+    pub fn collection_root(&self, path: &str) -> Option<&String> {
+        let path = Path::new(path);
+        self.collections
+            .iter()
+            .filter(|root| path.starts_with(root))
+            .max_by_key(|root| Path::new(root).components().count())
+    }
+
     pub fn filter_hint(&self) -> &'static str {
-        if self.hide_files {
+        if self.missing_only {
+            "Filter missing items"
+        } else if self.hide_files {
             "Filter folders"
         } else {
             "Filter files and requests"
@@ -311,6 +324,34 @@ pub fn node_path(node: &Node) -> &str {
     }
 }
 
+pub fn visit_items(nodes: &[Node], visit: &mut impl FnMut(&str, Target)) {
+    for node in nodes {
+        match node {
+            Node::Folder { path, children, .. } => {
+                visit(path, Target::Folder);
+                visit_items(children, visit);
+            }
+            Node::File { path, .. } => visit(path, Target::File),
+        }
+    }
+}
+
+// A change made through the UI is intentional, not a disappearance on disk.
+pub fn remove_item(nodes: &mut Vec<Node>, path: &Path) {
+    nodes.retain(|node| Path::new(node_path(node)) != path);
+    for node in nodes {
+        if let Node::Folder {
+            path: folder,
+            children,
+            ..
+        } = node
+            && path.starts_with(folder.as_str())
+        {
+            remove_item(children, path);
+        }
+    }
+}
+
 // A run immediately after Save must not wait for a filesystem event.
 pub fn update_options(folder: &mut Collection, path: &str, values: Options) {
     if folder.path == path {
@@ -375,6 +416,7 @@ pub struct Row {
     pub text: String,
     pub method: Option<String>,
     pub depth: usize,
+    pub missing: bool,
 }
 
 impl Row {
@@ -383,6 +425,7 @@ impl Row {
             root: root.into(),
             path: path.into(),
             target: Target::Entry(index),
+            missing: false,
             method: None,
             text: basename(path).into(),
             depth: Path::new(path).components().count() - Path::new(root).components().count() + 1,
@@ -424,7 +467,8 @@ impl FileFilter {
 pub fn rows(
     settings: &Settings,
     folders: &HashMap<String, Collection>,
-    missing: &[Row],
+    missing_roots: &HashSet<String>,
+    missing: &[(&str, &str, Target)],
 ) -> (Vec<Row>, FileFilter) {
     let mut rows = Vec::new();
     let search = settings.filter.trim();
@@ -444,10 +488,17 @@ pub fn rows(
     let mut paths = HashMap::new();
     for root in &settings.collections {
         let folder = folders.get(root);
+        let missing_root = missing_roots.contains(root);
+        let first = rows.len();
         let text = match folder {
             Some(f) => f.name.clone(),
+            None if missing_root => basename(root).to_owned(),
             None => format!("{} (unavailable)", basename(root)),
         };
+        let matched = search.as_ref().is_none_or(|re| re.is_match(&text));
+        if missing_root && !matched && !search.as_ref().is_some_and(|re| re.is_match(root)) {
+            continue;
+        }
         rows.push(Row {
             root: root.clone(),
             path: root.clone(),
@@ -455,22 +506,23 @@ pub fn rows(
             method: None,
             target: Target::Folder,
             depth: 0,
+            missing: missing_root,
         });
         if let Some(folder) = folder
-            && (search.is_some() || *settings.expanded.get(root).unwrap_or(&true))
+            && (settings.missing_only || search.is_some() || rows[first].expanded(settings))
         {
-            let matched = search.as_ref().is_none_or(|re| re.is_match(&folder.name));
-            let first = rows.len();
-            children(
-                &mut rows,
-                settings,
-                root,
-                &folder.children,
-                search.as_ref(),
-                1,
-                matched,
-            );
-            if search.is_some() {
+            if !settings.missing_only {
+                children(
+                    &mut rows,
+                    settings,
+                    root,
+                    &folder.children,
+                    search.as_ref(),
+                    1,
+                    matched,
+                );
+            }
+            if search.is_some() && !settings.missing_only {
                 // Collect before applying View, keeping overlapping roots independent.
                 let files = rows[first..]
                     .iter()
@@ -479,23 +531,124 @@ pub fn rows(
                     .collect();
                 paths.insert(root.clone(), files);
             }
-            // History rows are never runnable, even when they match the filter.
-            for row in missing.iter().filter(|row| &row.root == root) {
-                if (matched || search.as_ref().is_some_and(|re| re.is_match(&row.path)))
-                    && !rows[first..].iter().any(|r| r.path == row.path)
-                {
-                    rows.push(row.clone());
+            // Merge history only after collecting runnable files from the scan.
+            let history = settings
+                .missing_items
+                .get(root)
+                .into_iter()
+                .flatten()
+                .map(|(path, target)| (path.as_str(), *target));
+            let tabs = missing
+                .iter()
+                .filter(|(collection, _, _)| *collection == root)
+                .map(|&(_, path, target)| (path, target));
+            for (path, target) in history.chain(tabs) {
+                if !(settings.hide_files && target == Target::File) {
+                    insert_missing(
+                        &mut rows,
+                        first,
+                        folder,
+                        path,
+                        target,
+                        settings,
+                        search.as_ref(),
+                    );
                 }
             }
         }
+        if settings.missing_only && !missing_root && rows.len() == first + 1 {
+            rows.pop();
+        }
     }
-    if settings.hide_files && (search.is_some() || !missing.is_empty()) {
+    if settings.hide_files && search.is_some() {
         rows.retain(|r| r.target == Target::Folder);
     }
-    if search.is_none() {
+    if search.is_none() && !settings.missing_only {
         return (rows, FileFilter::All);
     }
     (rows, FileFilter::Matching(paths))
+}
+
+fn insert_missing(
+    rows: &mut Vec<Row>,
+    root: usize,
+    folder: &Collection,
+    path: &str,
+    target: Target,
+    settings: &Settings,
+    search: Option<&Regex>,
+) {
+    let branch: Vec<_> = Path::new(path)
+        .ancestors()
+        .take_while(|p| *p != Path::new(&folder.path))
+        .filter_map(Path::to_str)
+        .collect();
+    if search.is_some_and(|re| {
+        !re.is_match(&folder.name)
+            && !re.is_match(path)
+            && !branch.iter().any(|p| re.is_match(basename(p)))
+    }) {
+        return;
+    }
+    // A refresh may have found the file again. Check before adding any parent rows.
+    let mut nodes = folder.children.as_slice();
+    let mut existing = 0;
+    for &item in branch.iter().rev() {
+        match nodes.iter().find(|n| node_path(n) == item) {
+            Some(Node::Folder { children, .. }) if item != path => {
+                existing += 1;
+                nodes = children;
+            }
+            Some(_) => return,
+            None => break,
+        };
+    }
+    let mut parent = root;
+    for (index, item) in branch.into_iter().rev().enumerate() {
+        let kind = if item == path { target } else { Target::Folder };
+        let depth = rows[parent].depth + 1;
+        let name = basename(item);
+        let key = (kind == Target::File, name.to_lowercase());
+        let mut at = parent + 1;
+        while let Some(row) = rows.get(at) {
+            if row.depth < depth
+                || (row.depth == depth
+                    && (row.path == item
+                        || (row.target == Target::File, row.text.to_lowercase()) > key))
+            {
+                break;
+            }
+            at += 1;
+        }
+        if rows.get(at).is_none_or(|row| row.path != item) {
+            rows.insert(
+                at,
+                Row {
+                    root: folder.path.clone(),
+                    path: item.into(),
+                    text: name.into(),
+                    target: kind,
+                    depth,
+                    method: None,
+                    missing: index >= existing
+                        && settings
+                            .missing_items
+                            .get(&folder.path)
+                            .is_none_or(|items| {
+                                !items.contains_key(path) || items.contains_key(item)
+                            }),
+                },
+            );
+        }
+        if search.is_none()
+            && !settings.missing_only
+            && !rows[at].missing
+            && !rows[at].expanded(settings)
+        {
+            return;
+        }
+        parent = at;
+    }
 }
 
 fn children(
@@ -521,6 +674,7 @@ fn children(
             text: basename(path).into(),
             method: None,
             depth,
+            missing: false,
             target: if matches!(node, Node::File { .. }) {
                 Target::File
             } else {
@@ -558,6 +712,7 @@ fn children(
                                 method: Some(entry.method.clone()),
                                 target: Target::Entry(entry.index),
                                 depth: depth + 1,
+                                missing: false,
                             });
                         }
                     }
@@ -577,6 +732,46 @@ mod tests {
     use hurlui_core::{collection, store};
     use serde_json::json;
     use std::fs;
+
+    #[test]
+    fn missing_parent_is_shared_and_refresh_removes_recovered_paths_from_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let folder = dir.path().join("users");
+        let a = folder.join("a.hurl");
+        let b = folder.join("b.hurl");
+        let settings = Settings {
+            collections: vec![root.into()],
+            missing_only: true,
+            ..Settings::default()
+        };
+        let rows = || {
+            let scan =
+                collection::scan(dir.path(), root, &mut collection::ScanCache::default()).unwrap();
+            let missing = [b.as_path(), a.as_path()]
+                .map(|p| (root, p.to_str().unwrap(), super::Target::File));
+            super::rows(
+                &settings,
+                &[(root.into(), scan)].into(),
+                &Default::default(),
+                &missing,
+            )
+            .0
+        };
+        let absent = rows();
+        assert_eq!(absent.len(), 4);
+        assert_eq!(absent[1].text, "users");
+        assert!(absent[1..].iter().all(|row| row.missing));
+        assert_eq!(absent[2].text, "a.hurl");
+        fs::create_dir(&folder).unwrap();
+        fs::write(&a, "GET https://example.org\n").unwrap();
+        let partial = rows();
+        assert_eq!(partial.len(), 3);
+        assert!(!partial[1].missing);
+        assert_eq!(partial[2].text, "b.hurl");
+        fs::write(&b, "GET https://example.org\n").unwrap();
+        assert!(rows().is_empty());
+    }
 
     #[test]
     fn variable_files_are_scoped_to_each_file_in_a_folder_run() {

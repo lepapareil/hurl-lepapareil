@@ -1,5 +1,6 @@
 mod assist;
 mod edits;
+mod history;
 mod runs;
 mod search;
 mod session;
@@ -28,12 +29,14 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 actions!(
     hurlui,
     [
         Open,
         FindRequest,
+        FindHurlFolders,
         FindSource,
         ShowCommands,
         ChangeTheme,
@@ -67,10 +70,31 @@ struct Tab {
     saved_run: Option<u64>,
     run_mode: RunMode,
     running: Option<Running>,
+    run_clock: Option<RunClock>,
     message: String,
     warning: Option<String>,
     syntax_message: Option<String>,
     syntax_check: Option<Task<()>>,
+}
+
+// Keep the visual transition independent of completion, cancellation and result delivery.
+struct RunClock {
+    started: Instant,
+    initial: f32,
+    fade_out: Option<Instant>,
+}
+
+impl RunClock {
+    const FADE: Duration = Duration::from_millis(180);
+
+    fn progress(&self, now: Instant) -> f32 {
+        let elapsed = now.saturating_duration_since(self.started);
+        let fading = self
+            .fade_out
+            .map_or(Duration::ZERO, |end| now.saturating_duration_since(end));
+        let progress = (self.initial + elapsed.div_duration_f32(Self::FADE)).min(1.);
+        (progress - fading.div_duration_f32(Self::FADE)).max(0.)
+    }
 }
 
 impl Tab {
@@ -134,10 +158,8 @@ enum Operation {
 }
 
 struct Prompt {
-    op: Operation,
     row: Row,
-    input: Field,
-    snapshot: Option<String>,
+    destination: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -170,6 +192,7 @@ enum OpenAction {
 pub struct Workspace {
     focus: FocusHandle,
     core: Arc<Ctx>,
+    watch_disk: bool,
     settings: Settings,
     settings_error: Option<String>,
     folders: HashMap<String, Collection>,
@@ -217,16 +240,24 @@ impl Workspace {
         let (tx, rx) = async_channel::unbounded();
         let core = Ctx::new(
             config,
-            Box::new(move |_, payload| {
-                if let Some(path) = payload["path"].as_str() {
-                    let _ = tx.try_send(path.to_owned());
+            Box::new(move |event, payload| {
+                if event == "variables-changed" {
+                    let _ = tx.try_send(None);
+                } else if let Some(path) = payload["path"].as_str() {
+                    let _ = tx.try_send(Some(path.to_owned()));
                 }
             }),
         );
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(root) = rx.recv().await {
                 if this
-                    .update_in(cx, |ui, window, cx| ui.scan(root, window, cx))
+                    .update_in(cx, |ui, window, cx| match root {
+                        Some(root) => ui.scan(root, window, cx),
+                        None => {
+                            ui.load_variable_files();
+                            cx.notify();
+                        }
+                    })
                     .is_err()
                 {
                     break;
@@ -242,7 +273,11 @@ impl Workspace {
                     .rows
                     .iter()
                     .find(|row| matches!(row.target, Target::Entry(_)))
-                    .or_else(|| ui.rows.iter().find(|row| row.target == Target::File))
+                    .or_else(|| {
+                        ui.rows
+                            .iter()
+                            .find(|row| row.target == Target::File && !row.missing)
+                    })
                     .cloned()
                 {
                     w.focus(&ui.focus, cx);
@@ -264,6 +299,8 @@ impl Workspace {
         let mut ui = Self {
             focus,
             core,
+            // Native watcher threads cannot wake GPUI's deterministic scheduler.
+            watch_disk: !cx.is_test(),
             settings,
             settings_error: error.clone(),
             folders: HashMap::new(),
@@ -425,18 +462,11 @@ impl Workspace {
                 if tab.root == tab.path {
                     return None;
                 }
-                let path = Path::new(&tab.path);
-                Some(Row {
-                    root: tab.root.clone(),
-                    path: tab.path.clone(),
-                    text: path.strip_prefix(&tab.root).ok()?.display().to_string(),
-                    method: None,
-                    depth: 1,
-                    target,
-                })
+                Some((tab.root.as_str(), tab.path.as_str(), target))
             })
             .collect();
-        let (rows, filter) = model::rows(&self.settings, &self.folders, &missing);
+        let (rows, filter) =
+            model::rows(&self.settings, &self.folders, &self.missing_roots, &missing);
         self.file_filter = filter;
         // A newly created file only appears once its asynchronous scan has finished.
         if let Some(selected) = &self.selected
@@ -492,28 +522,27 @@ impl Workspace {
                 .and_then(|r| r.map_err(|e| e.to_string()));
             let _ = this.update_in(cx, |ui, window, cx| {
                 match result {
-                    Ok(Some(paths)) => {
-                        for path in paths {
-                            let path = path.to_string_lossy().into_owned();
-                            if create {
-                                let row = Row {
-                                    root: path.clone(),
-                                    text: path.clone(),
-                                    method: None,
-                                    path,
-                                    depth: 0,
-                                    target: Target::Folder,
-                                };
-                                ui.prompt = Some(Prompt {
-                                    op: Operation::NewRoot,
-                                    row,
-                                    input: editor::field("", "Name", window, cx),
-                                    snapshot: None,
-                                });
-                            } else {
-                                ui.add_folder(path, window, cx);
-                            }
+                    Ok(Some(paths)) if create => {
+                        if let Some(parent) = paths.first() {
+                            let path = parent.display().to_string();
+                            let row = Row {
+                                root: path.clone(),
+                                text: path.clone(),
+                                method: None,
+                                path,
+                                depth: 0,
+                                missing: false,
+                                target: Target::Folder,
+                            };
+                            ui.name_dialog(row, Operation::NewRoot, window, cx);
                         }
+                    }
+                    Ok(Some(paths)) => {
+                        let paths = paths
+                            .iter()
+                            .map(|path| path.display().to_string())
+                            .collect();
+                        ui.add_folders(paths, window, cx);
                     }
                     Ok(None) => (),
                     Err(e) => ui.error = Some(e),
@@ -560,14 +589,48 @@ impl Workspace {
         Ok(())
     }
 
-    fn add_folder(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.settings.collections.contains(&path) {
-            self.settings.collections.push(path.clone());
+    fn add_folders(&mut self, mut paths: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        // A single selection can contain both a root and its descendants.
+        paths.sort_by_key(|path| Path::new(path).components().count());
+        let mut roots = HashSet::new();
+        for path in paths {
+            let root = match self.settings.collection_root(&path) {
+                Some(root)
+                    if collection::check_collection_path(Path::new(root), Path::new(&path))
+                        .is_ok() =>
+                {
+                    root.clone()
+                }
+                _ => {
+                    self.settings.collections.push(path.clone());
+                    path.clone()
+                }
+            };
+            for ancestor in Path::new(&path)
+                .ancestors()
+                .take_while(|p| p.starts_with(&root))
+            {
+                self.settings
+                    .expanded
+                    .insert(ancestor.display().to_string(), true);
+            }
+            roots.insert(root);
         }
-        self.settings.expanded.insert(path.clone(), true);
-        self.persist();
-        self.scan(path, window, cx);
-        self.refresh_rows(cx);
+        self.sidebar = true;
+        if self.settings.missing_only || !self.settings.filter.is_empty() {
+            self.settings.missing_only = false;
+            self.search.update(cx, |field, cx| {
+                field.set_placeholder(self.settings.filter_hint(), window, cx);
+                field.set_value("", window, cx);
+            });
+            self.filter_changed(cx);
+        } else {
+            self.persist();
+            self.refresh_rows(cx);
+        }
+        for root in roots {
+            self.scan(root, window, cx);
+        }
     }
 
     fn scan(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -583,13 +646,22 @@ impl Workspace {
         self.scans.insert(path.clone(), id);
         let core = self.core.clone();
         let root = path.clone();
+        let previous = self.inventory(&root);
+        let visible = self
+            .settings
+            .expanded
+            .keys()
+            .map(PathBuf::from)
+            .filter(|p| p.starts_with(&root))
+            .collect();
         let task = cx.background_spawn(async move {
-            let result = core.scan(&root);
+            let result = core.scan_with_folders(&root, &visible);
             let missing = result.is_err() && matches!(Path::new(&root).try_exists(), Ok(false));
-            (result, missing)
+            let changes = history::removed_items(previous, result.as_ref().ok());
+            (result, missing, changes)
         });
         cx.spawn_in(window, async move |this, cx| {
-            let (result, missing) = task.await;
+            let (result, missing, changes) = task.await;
             let _ = this.update_in(cx, |ui, window, cx| {
                 if ui.scans.get(&path) != Some(&id) {
                     return;
@@ -598,10 +670,14 @@ impl Workspace {
                 ui.missing_roots.remove(&path);
                 match result {
                     Ok(folder) => {
-                        if let Err(e) = ui.core.watch(&path) {
+                        ui.update_missing(&path, changes, false);
+                        if ui.watch_disk
+                            && let Err(e) = ui.core.watch(&path)
+                        {
                             ui.error = Some(e);
                         }
                         for file in &folder.environments {
+                            ui.settings.missing_variables.remove(&file.path);
                             ui.variable_keys.insert(
                                 file.path.clone(),
                                 file.variables.iter().map(|v| v.name.clone()).collect(),
@@ -614,6 +690,8 @@ impl Workspace {
                         ui.folders.remove(&path);
                         if missing {
                             ui.missing_roots.insert(path.clone());
+                            ui.core.unwatch(&path);
+                            ui.update_missing(&path, changes, true);
                         } else {
                             ui.error = Some(e);
                         }
@@ -642,7 +720,9 @@ impl Workspace {
             .tabs
             .iter()
             .filter(|t| {
-                t.root == root && matches!(t.document, Document::File(_) | Document::Entry(_))
+                t.root == root
+                    && !self.path_missing(t)
+                    && matches!(t.document, Document::File(_) | Document::Entry(_))
             })
             .map(|t| t.path.clone())
             .collect();
@@ -790,6 +870,7 @@ impl Workspace {
             saved_run: None,
             run_mode: RunMode::Sequential,
             running: None,
+            run_clock: None,
             message: "Ready".into(),
             warning: None,
             syntax_message: None,
@@ -1025,15 +1106,19 @@ impl Workspace {
                 target: Target::File,
                 method: None,
                 depth: parent.depth + 1,
+                missing: false,
             };
             let entry = Entry {
                 method,
                 ..Entry::default()
             };
-            if !self.settings.filter.is_empty() {
+            if self.settings.missing_only || !self.settings.filter.is_empty() {
+                self.settings.missing_only = false;
                 self.settings.filter.clear();
-                self.search
-                    .update(cx, |field, cx| field.set_value("", window, cx));
+                self.search.update(cx, |field, cx| {
+                    field.set_placeholder(self.settings.filter_hint(), window, cx);
+                    field.set_value("", window, cx);
+                });
                 for ancestor in Path::new(&parent.path)
                     .ancestors()
                     .take_while(|path| path.starts_with(&parent.root))
@@ -1076,6 +1161,7 @@ impl Workspace {
             method: None,
             target: Target::Folder,
             depth: 0,
+            missing: false,
         };
         self.push(&row, title.into(), doc, String::new(), dirty);
     }
@@ -1338,7 +1424,15 @@ impl Workspace {
                     })
             });
         } else {
-            let missing = matches!(tab.document, Document::Missing(..));
+            let missing = self.missing_target(tab).is_some();
+            if missing {
+                if let Some(items) = self.settings.missing_items.get_mut(&tab.root) {
+                    items.remove(&tab.path);
+                }
+                if self.scans.contains_key(&tab.root) {
+                    self.scan(tab.root.clone(), window, cx);
+                }
+            }
             self.remove_tab(index);
             if missing {
                 self.refresh_rows(cx);
@@ -1442,6 +1536,9 @@ impl Workspace {
             return Err("Select a request or file".into());
         }
         let active = &self.tabs[self.active];
+        if self.path_missing(active) {
+            return Err("The file or folder is missing".into());
+        }
         let folder_run = matches!(active.document, Document::Runner);
         if folder_run && let FileFilter::Invalid(error) = &self.file_filter {
             return Err(format!("Invalid filter: {error}"));
@@ -1523,6 +1620,16 @@ impl Workspace {
             .collect();
         tab.results = results;
         tab.hide_response = false;
+        let now = cx.background_executor().now();
+        let progress = tab
+            .run_clock
+            .as_ref()
+            .map_or(0., |clock| clock.progress(now));
+        tab.run_clock = Some(RunClock {
+            started: now,
+            initial: progress,
+            fade_out: None,
+        });
         tab.running = Some(Running {
             active: HashMap::new(),
             queue,
@@ -1549,12 +1656,26 @@ impl Workspace {
         if run.active.is_empty() && run.queue.is_empty() {
             let stopped = run.stopping;
             tab.running = None;
+            if let Some(clock) = &mut tab.run_clock {
+                clock.fade_out = Some(
+                    cx.background_executor()
+                        .now()
+                        .max(clock.started + Duration::from_millis(500)),
+                );
+            }
             if matches!(tab.document, Document::Runner) {
                 tab.message = tab.results.folder_summary();
             }
+            if matches!(tab.document, Document::Entry(_))
+                && !tab.dirty.get()
+                && self.path_missing(&self.tabs[index])
+            {
+                self.remove_tab(index);
+                return;
+            }
             if !stopped
                 && self.settings_error.is_none()
-                && let Err(error) = tab.save_run(&self.core.config_dir)
+                && let Err(error) = self.tabs[index].save_run(&self.core.config_dir)
             {
                 self.error = Some(format!("Could not save last run: {error}"));
             }
@@ -1684,27 +1805,34 @@ impl Workspace {
         if row.depth == 0 {
             return self.apply_operation(row.clone(), Operation::Delete, "", None, w, cx);
         }
+        let affected =
+            |tab: &Tab| tab.root == row.root && Path::new(&tab.path).starts_with(&row.path);
+        if self
+            .tabs
+            .iter()
+            .any(|t| affected(t) && (t.dirty.get() || t.running.is_some()))
+        {
+            return Err("Resolve pending edits and stop active runs first".into());
+        }
         for i in (0..self.tabs.len()).rev() {
-            let tab = &self.tabs[i];
-            if tab.root == row.root
-                && tab.path == row.path
-                && matches!(tab.document, Document::Missing(..))
-            {
+            if affected(&self.tabs[i]) {
                 self.remove_tab(i);
             }
         }
+        if let Some(items) = self.settings.missing_items.get_mut(&row.root) {
+            items.retain(|path, _| !Path::new(path).starts_with(&row.path));
+        }
         self.settings.expanded.remove(&row.path);
+        self.persist();
+        // An older inventory must not bring back a reference that was just forgotten.
+        if self.scans.contains_key(&row.root) {
+            self.scan(row.root.clone(), w, cx);
+        }
         self.refresh_rows(cx);
         Ok(())
     }
 
-    fn prepare_move(
-        &mut self,
-        source: &Row,
-        target: &Row,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Result<(), String> {
+    fn prepare_move(&mut self, source: &Row, target: &Row) -> Result<(), String> {
         if target.root != source.root {
             return Err("Move within the same open folder only".into());
         }
@@ -1715,21 +1843,19 @@ impl Workspace {
         }
         self.prompt = Some(Prompt {
             row: source.clone(),
-            op: Operation::Move,
-            snapshot: Some(target.path.clone()),
-            input: editor::field("", "", window, cx),
+            destination: target.path.clone(),
         });
         Ok(())
     }
 
     fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
-        let prompt = self.prompt.as_ref().ok_or("No pending operation")?;
-        let input = prompt.input.read(cx).value();
+        let prompt = self.prompt.as_ref().ok_or("No pending move")?;
+        let destination = prompt.destination.clone();
         self.apply_operation(
             prompt.row.clone(),
-            prompt.op,
-            input.trim(),
-            prompt.snapshot.clone().as_deref(),
+            Operation::Move,
+            "",
+            Some(&destination),
             window,
             cx,
         )
@@ -1757,7 +1883,7 @@ impl Workspace {
             Operation::NewRoot => {
                 let path = collection::create_collection(&row.path, value)?;
                 self.prompt = None;
-                self.add_folder(path, window, cx);
+                self.add_folders(vec![path], window, cx);
                 return Ok(());
             }
             Operation::Clone => Some(collection::clone_file(&row.path, value)?),
@@ -1826,6 +1952,13 @@ impl Workspace {
                     })
                 };
                 self.relocate_variables(relocate);
+                if let Some(items) = self.settings.missing_items.remove(&row.root) {
+                    let items = items
+                        .into_iter()
+                        .map(|(path, target)| (relocate(&path).unwrap_or(path), target))
+                        .collect();
+                    self.settings.missing_items.insert(scan_root.clone(), items);
+                }
                 self.edits = std::mem::take(&mut self.edits)
                     .into_iter()
                     .map(|(mut key, history)| {
@@ -1893,12 +2026,16 @@ impl Workspace {
                     self.scans.remove(&row.root);
                     self.missing_roots.remove(&row.root);
                     self.settings.collections.retain(|p| p != &row.root);
+                    self.settings.missing_items.remove(&row.root);
                     self.folders.remove(&row.root);
                 } else {
                     if Path::new(&row.path).is_dir() != (row.target == Target::Folder) {
                         return Err("The item changed on disk. Refresh the folder.".into());
                     }
                     collection::delete_path(&row.path)?;
+                    if let Some(items) = self.settings.missing_items.get_mut(&row.root) {
+                        items.retain(|path, _| !Path::new(path).starts_with(&row.path));
+                    }
                     self.edits.retain(|key, _| {
                         !key.path()
                             .is_some_and(|path| Path::new(path).starts_with(&row.path))
@@ -1917,6 +2054,14 @@ impl Workspace {
                 None
             }
         };
+        if row.depth > 0
+            && !matches!(row.target, Target::Entry(_))
+            && matches!(op, Operation::Move | Operation::Rename | Operation::Delete)
+        {
+            for folder in self.folders.values_mut() {
+                model::remove_item(&mut folder.children, Path::new(&row.path));
+            }
+        }
         if destructive {
             let removed_before = self
                 .tabs
@@ -1942,6 +2087,7 @@ impl Workspace {
                     path,
                     target: Target::File,
                     depth: row.depth + 1,
+                    missing: false,
                 },
                 window,
                 cx,

@@ -29,7 +29,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, Metadata};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -189,6 +189,44 @@ pub fn is_ignored_name(name: &str) -> bool {
     name.starts_with('.') || name == "node_modules" || name == "target"
 }
 
+/// Discover collections by name only, without loading requests, options or variables.
+pub fn find_hurl_folders(root: &Path) -> (Vec<(String, Vec<String>)>, Vec<String>) {
+    let mut pending = vec![(root.to_owned(), 0)];
+    let mut matches = Vec::new();
+    let mut errors = Vec::new();
+    while let Some((dir, depth)) = pending.pop() {
+        let mut files = Vec::new();
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                errors.push(io_err(&dir, e));
+                continue;
+            }
+        };
+        for entry in entries {
+            let (path, kind) = match entry.and_then(|e| Ok((e.path(), e.file_type()?))) {
+                Ok((path, kind)) if !is_ignored_name(&file_name(&path)) => (path, kind),
+                Ok(_) => continue,
+                Err(e) => {
+                    errors.push(io_err(&dir, e));
+                    continue;
+                }
+            };
+            if kind.is_dir() && depth < MAX_DEPTH {
+                pending.push((path, depth + 1));
+            } else if kind.is_file() && is_hurl(&path) {
+                files.push(file_name(&path));
+            }
+        }
+        if !files.is_empty() {
+            files.sort_by_cached_key(|name| name.to_lowercase());
+            matches.push((display(&dir), files));
+        }
+    }
+    matches.sort_by_cached_key(|(path, _)| path.to_lowercase());
+    (matches, errors)
+}
+
 /// A modification time that close to the current time is not trusted: see
 /// [`file_stamp`]. Larger than the coarsest time stamps of file systems (2
 /// seconds on FAT).
@@ -336,7 +374,7 @@ impl ScanPass {
     }
 }
 
-fn scan_dir(dir: &Path, depth: usize, pass: &mut ScanPass) -> Scan {
+fn scan_dir(dir: &Path, depth: usize, pass: &mut ScanPass, visible: &HashSet<PathBuf>) -> Scan {
     let mut scan = Scan {
         nodes: vec![],
         hurl_files: 0,
@@ -360,12 +398,11 @@ fn scan_dir(dir: &Path, depth: usize, pass: &mut ScanPass) -> Scan {
         match entry.file_type() {
             Ok(t) if t.is_dir() => {
                 if depth < MAX_DEPTH {
-                    let sub = scan_dir(&path, depth + 1, pass);
+                    let sub = scan_dir(&path, depth + 1, pass, visible);
                     scan.hurl_files += sub.hurl_files;
                     scan.files += sub.files;
-                    // Folders of an unrelated project are hidden; empty
-                    // folders stay visible so that they can be filled.
-                    if sub.hurl_files > 0 || sub.files == 0 {
+                    // Keep empty and explicitly opened folders even without Hurl files.
+                    if sub.hurl_files > 0 || sub.files == 0 || visible.contains(&path) {
                         folders.push(Node::Folder {
                             name,
                             path: display(&path),
@@ -434,6 +471,15 @@ fn summaries(entries: &[Entry]) -> Vec<EntrySummary> {
 /// of this collection (an empty one for a first scan): files which did not
 /// change since are not read again. It is left with the files of this scan.
 pub fn scan(config_dir: &Path, path: &str, cache: &mut ScanCache) -> Result<Collection, String> {
+    scan_with_folders(config_dir, path, cache, &HashSet::new())
+}
+
+pub(crate) fn scan_with_folders(
+    config_dir: &Path,
+    path: &str,
+    cache: &mut ScanCache,
+    visible: &HashSet<PathBuf>,
+) -> Result<Collection, String> {
     let root = Path::new(path);
     let mut pass = ScanPass {
         previous: std::mem::take(&mut cache.files),
@@ -443,7 +489,7 @@ pub fn scan(config_dir: &Path, path: &str, cache: &mut ScanCache) -> Result<Coll
         // Nothing is kept of a collection which is gone.
         return Err(format!("{path} is not a directory"));
     }
-    let scanned = scan_dir(root, 0, &mut pass);
+    let scanned = scan_dir(root, 0, &mut pass, visible);
     cache.files = pass.seen;
     Ok(Collection {
         path: path.to_string(),
@@ -1068,6 +1114,39 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn discover_direct_hurl_folders_without_following_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for folder in ["z", "a/nested", ".hidden", "node_modules", "target"] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+            fs::write(root.join(folder).join("test.HURL"), "").unwrap();
+        }
+        fs::write(root.join("z.hurl"), "").unwrap();
+        fs::write(root.join("A.hurl"), "").unwrap();
+        fs::write(root.join("a/test.hurl.options"), "").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("z"), root.join("alias")).unwrap();
+        let (folders, errors) = find_hurl_folders(root);
+        assert!(errors.is_empty());
+        assert_eq!(
+            folders,
+            [
+                (
+                    display(root),
+                    vec!["A.hurl".to_owned(), "z.hurl".to_owned()]
+                ),
+                (
+                    display(&root.join("a/nested")),
+                    vec!["test.HURL".to_owned()]
+                ),
+                (display(&root.join("z")), vec!["test.HURL".to_owned()]),
+            ]
+        );
+        let (folders, errors) = find_hurl_folders(&root.join("absent"));
+        assert!(folders.is_empty() && !errors.is_empty());
     }
 
     #[test]

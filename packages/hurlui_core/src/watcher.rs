@@ -72,6 +72,21 @@ pub fn watch(
     path: &Path,
     on_change: impl Fn() + Send + 'static,
 ) -> Result<RecommendedWatcher, String> {
+    watch_directory(path, RecursiveMode::Recursive, on_change)
+}
+
+pub(crate) fn watch_variables(
+    path: &Path,
+    on_change: impl Fn() + Send + 'static,
+) -> Result<RecommendedWatcher, String> {
+    watch_directory(path, RecursiveMode::NonRecursive, on_change)
+}
+
+fn watch_directory(
+    path: &Path,
+    mode: RecursiveMode,
+    on_change: impl Fn() + Send + 'static,
+) -> Result<RecommendedWatcher, String> {
     let (tx, rx) = channel::<()>();
     // Some backends report canonical paths.
     let roots: Vec<PathBuf> = [Some(path.to_path_buf()), std::fs::canonicalize(path).ok()]
@@ -86,7 +101,12 @@ pub fn watch(
             let concerned = event.paths.is_empty()
                 || event.paths.iter().any(|p| {
                     let root = roots.iter().find(|r| p.starts_with(r)).unwrap_or(&roots[0]);
-                    relevant(root, p, &event.kind)
+                    match mode {
+                        RecursiveMode::Recursive => relevant(root, p, &event.kind),
+                        RecursiveMode::NonRecursive => {
+                            root == p || has_extension(p, "env") || p.ends_with(".env")
+                        }
+                    }
                 });
             if concerned {
                 let _ = tx.send(());
@@ -95,7 +115,7 @@ pub fn watch(
     })
     .map_err(|e| e.to_string())?;
     watcher
-        .watch(path, RecursiveMode::Recursive)
+        .watch(path, mode)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     std::thread::spawn(move || {
         while rx.recv().is_ok() {
@@ -116,6 +136,22 @@ pub fn watch(
 mod tests {
     use super::*;
     use notify::event::{CreateKind, DataChange, RemoveKind, RenameMode};
+
+    #[test]
+    fn external_variable_deletion_and_recreation_notify_the_ui() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("external.env");
+        std::fs::write(&file, "x=1").unwrap();
+        let (tx, rx) = channel();
+        let _watch = watch_variables(dir.path(), move || {
+            let _ = tx.send(());
+        })
+        .unwrap();
+        std::fs::remove_file(&file).unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::fs::write(&file, "x=2").unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
 
     #[test]
     fn only_what_the_collection_shows_is_relevant() {

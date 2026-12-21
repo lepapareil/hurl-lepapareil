@@ -40,7 +40,7 @@ complètent les clics, raccourcis et assertions sur l'état par des images.
 |---|---|
 | Barre intégrée : commandes Linux alignées en fenêtre compacte, annulation de la fermeture en présence de modifications invalides ou d'une exécution | `integrated_window_controls_protect_unsaved_edits`, `stop_only_one_tab_and_inspect_the_other_after_reindexing` |
 | Logo : animation au survol et au retour, versions des deux exécutables, outil absent | `visual_regression_workspace`, `logo_shows_complete_versions_and_reports_a_missing_binary` |
-| Deux thèmes, redémarrage, options et arguments | `theme_button_alternates_only_light_and_dark`, `preferences_survive_restart`, `visual_regression` |
+| Deux thèmes, redémarrage, chemin de Hurl détecté sans le figer dans les préférences, options et arguments | `theme_button_alternates_only_light_and_dark`, `preferences_survive_restart`, `visual_regression` |
 | Palette : filtrage, validation clavier, annulation | `command_palette_filters_dispatches_and_cancels` |
 | Main sur actions de la barre, explorateur, onglets, menus, modes du runner, fichiers de variables et modale ; flèche désactivée, saisie et redimensionnement | `hover_cursor_distinguishes_actions_from_disabled_buttons_and_text` |
 | Bordure rose, onglet ouvert sur le contenu, contour gris de la ligne sélectionnée ouvert à droite, lien fichier/formulaire, badges de méthode et compteurs | `visual_regression_workspace`, `guided_request_rows_save_as_hurl` |
@@ -50,11 +50,15 @@ complètent les clics, raccourcis et assertions sur l'état par des images.
 | Restaurer filtre, regex, ordre, onglet actif, outils et sélection indépendante de l'arbre, sans historique d'édition | `restore_order_and_selection_without_edit_history_or_results`, `restore_filtered_runner_tools_and_independent_tree_selection` |
 | Fichiers, dossiers et variables absents : références barrées, retrait au survol, exclusion des variables manquantes et des requêtes disparues | `restore_missing_paths_but_skip_deleted_requests`, `restore_order_and_selection_without_edit_history_or_results`, `visual_regression_missing_history` |
 | Dossiers et fichiers dépliés seulement par les chevrons ; menu View et visibilité des requêtes | `only_chevrons_toggle_folders_and_files`, `explorer_toggles_files_and_nested_requests` |
-| Icône remplacée par Run sans déplacer le nom ; actions à droite au survol, fermeture de la racine | `tree_swaps_icons_for_run_and_shows_other_actions_on_hover` |
+| Tri et alignement des fichiers absents dans leur dossier, repli, filtre **~~abc~~** combiné à la regex, persistance, retrait et retour sur disque | `missing_files_keep_their_place_and_filter_with_their_parents`, `missing_parent_is_shared_and_refresh_removes_recovered_paths_from_filter`, `visual_regression_missing_history` |
+| Suppression externe de fichiers, dossiers et variables ; notifications natives pour les `.env` externes | `external_deletions_survive_scans_until_forgotten_or_recreated`, `missing_unopened_file_keeps_its_existing_parent`, `external_variable_deletion_and_recreation_notify_the_ui` |
+| Création et ouverture de sous-dossiers sans dupliquer les racines, dépliage et restauration | `create_root_folder_from_toolbar`, `open_folders_groups_descendants_but_not_similar_names` |
+| Recherche récursive en modale depuis la barre et la palette, import des seuls dossiers cochés et annulation sans changer d'onglet | `discover_and_import_only_checked_hurl_folders`, `discover_direct_hurl_folders_without_following_links` |
+| Icône remplacée par Run sans déplacer le nom ; actions à droite au survol, Options uniquement sur les dossiers, fermeture de la racine | `tree_swaps_icons_for_run_and_shows_other_actions_on_hover` |
 | Racines séparées ; import cURL en modale, annulation et erreur | `roots_have_inset_separators_and_curl_import_is_modal` |
 | Barre de défilement, double-clic sur séparateurs, prise en compte des lignes hors écran et des deux dispositions | `explorer_scrollbar_drags_to_the_last_folder`, `double_click_fits_hidden_viewport_rows_and_shrinks_after_collapse`, `folder_results_follow_file_order_when_jobs_finish_out_of_order` |
 | Nouveau dossier, fichier et choix de la méthode, requête dans le fichier visé, doublon et sélection après filtrage | `create_folder_and_first_request_from_hover`, `new_request_targets_hovered_file_and_reselects_draft`, `cancel_new_file_after_duplicate_name`, `reveal_new_file_after_filtered_scan` |
-| Renommage du fichier, du dossier et de la racine ; déplacement avec confirmation et protection des saisies | `rename_file_folder_and_root_keeps_tabs_and_environment`, `drag_file_cancel_then_confirm`, `drag_folder_requires_saved_descendants` |
+| Renommage et duplication en modale, fichier, dossier et racine ; déplacement avec confirmation et protection des saisies | `rename_file_folder_and_root_keeps_tabs_and_environment`, `saved_run_follows_rename_but_not_a_duplicate`, `drag_file_cancel_then_confirm`, `drag_folder_requires_saved_descendants` |
 | Suppression confirmée d'une requête, d'un fichier ou d'un dossier non ouvert | `deleting_from_hover_confirms_the_unopened_request_file_and_folder` |
 | Recherche dans les sources et dans les requêtes repliées, accès à la ligne et diagnostics | `search_sources_and_check_autosaved_diagnostics`, `find_request_in_collapsed_file_and_edit_headers` |
 
@@ -80,6 +84,7 @@ distinctes de la CI. La synchronisation du catalogue avec la CLI relève du
 | Demande et critère vérifié | Tests automatiques |
 |---|---|
 | Exécuter depuis la gouttière ou l'explorateur, sans ouvrir deux fois le fichier | `raw_run_replaces_only_the_method_line_number_after_scrolling`, `run_hovered_file_opens_once_and_executes_the_whole_file` |
+| Couleurs GET et POST, point du formulaire, fondu de l'horloge sans décalage et maintien à 500 ms même après la fin du lancement | `visual_regression_workspace` |
 | Clic sur dossier sans exécution, fichiers et méthodes en ordre, ouverture par l'icône de droite au survol, conservation du sous-onglet Response | `run_hovered_folder_and_inspect_all_files` |
 | Filtre du runner, regex invalide, dossiers repliés, requêtes chaînées | `folder_run_uses_filtered_files_regardless_of_view_and_keeps_chained_requests`, `legacy_preferences_and_nested_options_apply_to_chained_requests` |
 | Appui long à 500 ms, modes séquentiel/parallèle, limite des jobs, changement de mode sans lancement, ordre des retours | `hold_folder_run_chooses_mode_without_starting_the_default`, `folder_results_follow_file_order_when_jobs_finish_out_of_order` |
@@ -117,8 +122,8 @@ Les [références](screenshots/) couvrent l'accueil compact, la palette, le
 fichier lié au formulaire, la requête, le runner, la pastille en échec avec
 son infobulle, la timeline, la recherche, les préférences, le tableau des
 variables, la modale d'ouverture et les éléments absents au démarrage. Les nouvelles vues excluent la barre
-d'état et masquent le chemin temporaire du tableau après vérification de sa
-valeur. Les petites zones critiques sont aussi contrôlées directement.
+d'état et masquent les chemins propres à la machine (tableau et binaire Hurl),
+vérifiés séparément. Les petites zones critiques sont aussi contrôlées directement.
 Le test refuse une variation d'au moins 0,5 % des pixels avec un écart
 supérieur à 24 sur un canal RVB. Examiner les images `actual/` en cas
 d'échec avant toute [mise à jour des références](../README.md#régressions-visuelles-sous-linux).
@@ -129,7 +134,7 @@ d'échec avant toute [mise à jour des références](../README.md#régressions-v
 | Fenêtres | Déplacer, réduire, maximiser, restaurer et fermer avec les décorations du système, y compris avec plusieurs écrans et mises à l'échelle. Vérifier Windows et macOS séparément de Linux. |
 | Mouvements | Le test échantillonne le logo pendant l'aller et le retour, et le fondu sans glissement de la modale Open variable file. Contrôler la fluidité, le sens et les autres modales sur le bureau. |
 | Pointeur, aides et styles | Le curseur résolu est testé sur des contrôles représentatifs, pas sur chaque état de chaque composant. Vérifier les menus natifs, les confirmations de fermeture, les infobulles restantes, la couleur ANSI et les autres tailles de fenêtre. |
-| Intégration système | La fixture GPUI désabonne les watchers après le premier scan. Vérifier les notifications du système de fichiers et les événements externes avec l'application installée. |
+| Intégration système | Le simulateur GPUI déclenche les scans sans thread système. Les notifications natives sont testées séparément ; vérifier aussi leur intégration avec l'application installée. |
 
 Les variantes abandonnées (Tauri, Wry, thème système, boutons de pliage et
 de suppression du contour, onglet History) ne sont pas des fonctionnalités

@@ -159,6 +159,7 @@ impl Workspace {
         }
         let row = Row {
             root: hit.root.clone(),
+            missing: false,
             path: hit.path.clone(),
             target: Target::File,
             text: basename(&hit.path).into(),

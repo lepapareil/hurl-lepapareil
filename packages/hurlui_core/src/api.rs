@@ -20,8 +20,8 @@
 use notify::RecommendedWatcher;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
 use std::collections::hash_map::Entry as MapEntry;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -37,6 +37,7 @@ pub struct Ctx {
     emit: Emitter,
     runs: Runs,
     watchers: Mutex<HashMap<String, RecommendedWatcher>>,
+    variable_watchers: Mutex<HashMap<PathBuf, RecommendedWatcher>>,
     /// What the last scan of each open collection (by path) learnt of its
     /// files: a collection is scanned again after every change.
     scans: Mutex<HashMap<String, ScanCache>>,
@@ -46,9 +47,18 @@ pub struct Ctx {
 
 impl Ctx {
     pub fn scan(&self, path: &str) -> Result<collection::Collection, String> {
+        self.scan_with_folders(path, &HashSet::new())
+    }
+
+    pub fn scan_with_folders(
+        &self,
+        path: &str,
+        visible: &HashSet<PathBuf>,
+    ) -> Result<collection::Collection, String> {
         // Do not hold the lock while reading files.
         let mut cache = self.scans.lock().unwrap().remove(path).unwrap_or_default();
-        let collection = collection::scan(&self.config_dir, path, &mut cache)?;
+        let collection =
+            collection::scan_with_folders(&self.config_dir, path, &mut cache, visible)?;
         self.scans.lock().unwrap().insert(path.to_owned(), cache);
         Ok(collection)
     }
@@ -71,6 +81,27 @@ impl Ctx {
     pub fn unwatch(&self, path: &str) {
         self.watchers.lock().unwrap().remove(path);
         self.scans.lock().unwrap().remove(path);
+    }
+
+    /// Watch the parent rather than the file so atomic replacements and recreations are seen.
+    pub fn watch_variable_folders(
+        self: &Arc<Self>,
+        folders: &HashSet<PathBuf>,
+    ) -> Result<(), String> {
+        let mut watchers = self.variable_watchers.lock().unwrap();
+        watchers.retain(|path, _| folders.contains(path));
+        for path in folders {
+            if !watchers.contains_key(path) {
+                let emitter = Arc::downgrade(self);
+                let watcher = watcher::watch_variables(path, move || {
+                    if let Some(ctx) = emitter.upgrade() {
+                        (ctx.emit)("variables-changed", Value::Null);
+                    }
+                })?;
+                watchers.insert(path.clone(), watcher);
+            }
+        }
+        Ok(())
     }
 
     /// Register before scheduling the worker so Stop also covers queued work.
@@ -121,6 +152,7 @@ impl Ctx {
             emit,
             runs: Runs::default(),
             watchers: Mutex::new(HashMap::new()),
+            variable_watchers: Mutex::new(HashMap::new()),
             scans: Mutex::new(HashMap::new()),
             hurlfmt: Hurlfmt::default(),
         })

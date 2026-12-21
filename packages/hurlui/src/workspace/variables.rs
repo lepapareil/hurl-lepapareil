@@ -5,6 +5,45 @@ use std::fs;
 use std::path::Path;
 
 impl Workspace {
+    fn watch_variables(&mut self) {
+        if !self.watch_disk {
+            return;
+        }
+        let folders = self
+            .settings
+            .variable_files
+            .keys()
+            .filter_map(|path| Path::new(path).parent())
+            .filter(|dir| dir.is_dir())
+            .map(Path::to_owned)
+            .collect();
+        if let Err(error) = self.core.watch_variable_folders(&folders) {
+            self.error = Some(error);
+        }
+    }
+
+    pub(super) fn mark_variable_missing(&mut self, file: String) {
+        self.variable_keys.remove(&file);
+        let scope = Path::new(&file)
+            .parent()
+            .map(|dir| dir.display().to_string());
+        self.settings
+            .variable_files
+            .entry(file.clone())
+            .or_insert(scope);
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| {
+            tab.path == file
+                && matches!(tab.document, Document::Environment { .. })
+                && !tab.dirty.get()
+        }) {
+            tab.path.clear();
+            tab.document = Document::VariableFiles;
+            tab.dirty = Dirty::default();
+            tab.message = "Ready".into();
+        }
+        self.settings.missing_variables.insert(file);
+    }
+
     pub(super) fn load_variable_files(&mut self) {
         let settings = &mut self.settings;
         // A selected or edited .env may originally have been discovered by a scan.
@@ -21,6 +60,7 @@ impl Workspace {
             )
             .cloned()
             .collect::<std::collections::BTreeSet<_>>();
+        let mut missing = Vec::new();
         settings.missing_variables.clear();
         for file in files {
             let path = Path::new(&file);
@@ -36,16 +76,15 @@ impl Workspace {
                     if matches!(path.try_exists(), Ok(false))
                         && collection::variable_file_key(path).is_ok() =>
                 {
-                    self.variable_keys.remove(&file);
-                    settings
-                        .variable_files
-                        .entry(file.clone())
-                        .or_insert_with(|| path.parent().map(|dir| dir.display().to_string()));
-                    settings.missing_variables.insert(file);
+                    missing.push(file);
                 }
                 Err(error) => self.error = Some(error),
             }
         }
+        for file in missing {
+            self.mark_variable_missing(file);
+        }
+        self.watch_variables();
     }
 
     pub(super) fn variable_applies(
@@ -117,6 +156,7 @@ impl Workspace {
             .into_iter()
             .map(|(path, keys)| (update(path), keys))
             .collect();
+        self.watch_variables();
     }
 
     pub(super) fn register_variables(&mut self, path: String, global: bool) -> Result<(), String> {
@@ -131,6 +171,7 @@ impl Workspace {
             Some(crate::model::variable_directory(&path)?)
         };
         self.settings.variable_files.insert(path, scope);
+        self.watch_variables();
         self.persist();
         Ok(())
     }
@@ -184,10 +225,15 @@ impl Workspace {
         self.edits.remove(&Key::Environment(path.into()));
         self.variable_keys.remove(path);
         self.settings.variable_files.remove(path);
-        if !self.settings.missing_variables.remove(path) {
+        if self.settings.missing_variables.remove(path) {
+            for folder in self.folders.values_mut() {
+                folder.environments.retain(|file| file.path != path);
+            }
+        } else {
             self.settings.hidden_variable_files.insert(path.into());
         }
         self.settings.selected_variables.retain(|p| p != path);
+        self.watch_variables();
         self.persist();
         Ok(())
     }
