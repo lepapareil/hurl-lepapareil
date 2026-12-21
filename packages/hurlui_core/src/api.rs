@@ -47,13 +47,13 @@ pub struct Ctx {
 
 impl Ctx {
     pub fn scan(&self, path: &str) -> Result<collection::Collection, String> {
-        self.scan_with_folders(path, &HashSet::new())
+        self.scan_with_folders(path, None)
     }
 
     pub fn scan_with_folders(
         &self,
         path: &str,
-        visible: &HashSet<PathBuf>,
+        visible: Option<&HashSet<PathBuf>>,
     ) -> Result<collection::Collection, String> {
         // Do not hold the lock while reading files.
         let mut cache = self.scans.lock().unwrap().remove(path).unwrap_or_default();

@@ -13,6 +13,9 @@ pub type Options = Map<String, Value>;
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     pub collections: Vec<String>,
+    /// Explicitly added subfolders stay visible before their first Hurl file.
+    #[serde(skip_serializing_if = "HashSet::is_empty")]
+    pub added_folders: HashSet<String>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     pub missing_items: HashMap<String, HashMap<String, Target>>,
     pub open_tabs: Vec<SavedTab>,

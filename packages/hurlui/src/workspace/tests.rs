@@ -1039,6 +1039,7 @@ fn external_deletions_survive_scans_until_forgotten_or_recreated(cx: &mut TestAp
     fs::write(&external, "external=two\n").unwrap();
     let mut settings = Settings {
         collections: vec![root.clone()],
+        added_folders: [subfolder.clone()].into(),
         selected_variables: vec![external.clone()],
         show_requests: true,
         ..Settings::default()
@@ -1538,7 +1539,9 @@ fn double_click_fits_hidden_viewport_rows_and_shrinks_after_collapse(cx: &mut Te
     let folder = dir.path().join("api");
     fs::create_dir(&folder).unwrap();
     for i in 0..30 {
-        fs::create_dir(folder.join(format!("{i:02}"))).unwrap();
+        let sub = folder.join(format!("{i:02}"));
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("list.hurl"), "").unwrap();
     }
     let name = format!("z-{}.hurl", "W".repeat(32));
     fs::write(folder.join(&name), "GET https://example.org\n").unwrap();
@@ -1578,7 +1581,9 @@ fn explorer_scrollbar_drags_to_the_last_folder(cx: &mut TestAppContext) {
     use gpui_kit::{component::scroll::ScrollbarHandle, point};
     let dir = tempfile::tempdir().unwrap();
     for i in 0..100 {
-        fs::create_dir(dir.path().join(format!("api-{i:02}"))).unwrap();
+        let sub = dir.path().join(format!("api-{i:02}"));
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("list.hurl"), "").unwrap();
     }
     let mut settings = Settings::default();
     settings
@@ -2163,6 +2168,9 @@ fn drag_file_cancel_then_confirm(cx: &mut TestAppContext) {
     fs::create_dir(dir.path().join("users")).unwrap();
     fs::write(&path, "GET https://example.org\n").unwrap();
     let mut settings = Settings::default();
+    settings
+        .added_folders
+        .insert(dir.path().join("users").display().to_string());
     let root = dir.path().to_str().unwrap();
     settings.collections.push(root.into());
     settings.save(dir.path()).unwrap();
@@ -2202,6 +2210,7 @@ fn drag_folder_requires_saved_descendants(cx: &mut TestAppContext) {
     let file = folder.join("list.hurl");
     fs::write(&file, "GET https://example.org\n").unwrap();
     let mut settings = Settings::default();
+    settings.added_folders.insert(target.display().to_string());
     settings.collections.push(root.into());
     settings.show_requests = true;
     settings
@@ -2669,6 +2678,9 @@ fn create_root_folder_from_toolbar(cx: &mut TestAppContext) {
     cx.read(|cx| assert_eq!(ui.read(cx).rows[0].text, "new-api"));
     let root = dir.path().join("new-api");
     cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find(("file", 0usize)).selected(), Some(true));
+        assert!(ui.read(cx).tree_focus.is_focused(w));
         w.click(("expand", 0usize), cx);
         w.click("new-root", cx);
     })
@@ -2687,10 +2699,93 @@ fn create_root_folder_from_toolbar(cx: &mut TestAppContext) {
         assert_eq!(ui.rows[1].text, "test");
         assert_eq!(ui.rows[1].depth, 1);
         assert_eq!(ui.rows[1].root, ui.rows[0].path);
+        assert_eq!(ui.selected.as_ref().unwrap().path, ui.rows[1].path);
+        assert!(ui.tabs.is_empty());
     };
     cx.read(|cx| check(ui.read(cx)));
     let (_, restored) = mount(dir.path(), cx);
     cx.read(|cx| check(restored.read(cx)));
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(ui.read(cx).tree_focus.is_focused(w));
+        for i in 0..=1usize {
+            w.hover(("tree-icon", i), cx);
+            w.render_frame(cx);
+            let icon = w.find(("tree-icon", i));
+            assert!(icon.visible());
+            assert!(icon.label().unwrap().contains("at least one .hurl file"));
+            assert!(w.try_find(("runner", i)).is_none());
+            assert!(w.find(("new-file", i)).visible());
+        }
+        w.click(("file", 1usize), cx);
+        w.render_frame(cx);
+        assert!(w.try_find("run").is_none());
+        fs::write(root.join("test/first.hurl"), "GET https://example.org\n").unwrap();
+        w.click("refresh", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("run").visible());
+        for i in 0..=1usize {
+            w.hover(("file", i), cx);
+            w.render_frame(cx);
+            assert!(w.find(("runner", i)).visible());
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn open_folder_reveals_only_hurl_branches_and_focuses_new_root(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("projects");
+    for name in ["empty", "unrelated/empty", "orders/nested", "orders/unused"] {
+        fs::create_dir_all(root.join(name)).unwrap();
+    }
+    fs::write(root.join("unrelated/notes.txt"), "notes").unwrap();
+    fs::write(root.join("orders/nested/list.HURL"), "").unwrap();
+    let mut settings = Settings::default();
+    for i in 0..35 {
+        let other = dir.path().join(format!("other-{i}"));
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("test.hurl"), "").unwrap();
+        settings.collections.push(other.display().to_string());
+    }
+    settings.save(dir.path()).unwrap();
+    let (handle, ui) = mount(dir.path(), cx);
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click("preferences", cx);
+        w.click("open", cx);
+    })
+    .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![root.clone()]));
+    advance(cx, 350);
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let workspace = ui.read(cx);
+        assert_eq!(workspace.tabs.len(), 1);
+        assert!(workspace.tree_focus.is_focused(w));
+        let i = workspace
+            .rows
+            .iter()
+            .position(|r| r.text == "projects")
+            .unwrap();
+        let row = w.find(("file", i));
+        assert_eq!(row.selected(), Some(true));
+        assert!(row.visible());
+        assert_eq!(workspace.rows.len(), i + 2);
+        assert_eq!(workspace.rows[i + 1].text, "orders");
+        w.hover(("file", i), cx);
+        w.render_frame(cx);
+        assert!(w.find(("runner", i)).visible());
+        w.click(("expand", i + 1), cx);
+        assert_eq!(ui.read(cx).rows.len(), i + 3);
+        assert_eq!(ui.read(cx).rows[i + 2].text, "nested");
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -3110,7 +3205,14 @@ fn deleting_from_hover_confirms_the_unopened_request_file_and_folder(cx: &mut Te
         }
         match i {
             4 => assert_eq!(fs::read_to_string(&file).unwrap(), first),
-            2 => assert!(!file.exists()),
+            2 => {
+                assert!(!file.exists());
+                cx.read(|cx| {
+                    let ui = ui.read(cx);
+                    assert_eq!(ui.rows[1].path, folder.display().to_string());
+                    assert!(ui.empty_folder(root, &ui.rows[1].path));
+                });
+            }
             _ => assert!(!folder.exists()),
         }
     }

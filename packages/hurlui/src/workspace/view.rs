@@ -51,6 +51,8 @@ use std::rc::Rc;
 type Cx<'a> = Context<'a, Workspace>;
 type Outcome = Result<(), String>;
 const TREE_INDENT: Pixels = px(16.);
+const EMPTY_FOLDER_HINT: &str =
+    "Add at least one .hurl file to this folder or a subfolder to run it.";
 const FOLDER_ROW_HEIGHT: Pixels = px(36.);
 const FOLDER_OPEN_SIZE: Pixels = px(20.);
 const FRAME_INSET: Pixels = px(5.);
@@ -2634,7 +2636,7 @@ impl Workspace {
         }
     }
 
-    fn tree_title(row: &Row, i: usize, open: bool, cx: &Cx) -> Div {
+    fn tree_title(&self, row: &Row, i: usize, open: bool, cx: &Cx) -> Div {
         let path = row.path.clone();
         let target = row.clone();
         let run = run_button(
@@ -2720,6 +2722,43 @@ impl Workspace {
             };
             object_icon(symbol, cx).id(("tree-icon", i)).test_support()
         };
+        let leading = if row.target == Target::Folder && self.empty_folder(&row.root, &row.path) {
+            let duration = cx.theme().motion.duration_slow * 6;
+            let icon = icon
+                .rounded_sm()
+                .bg(rgb(0xfacc15).opacity(0.8))
+                .aria_label(EMPTY_FOLDER_HINT)
+                .tooltip(|w, cx| Tooltip::new(EMPTY_FOLDER_HINT).build(w, cx));
+            if duration.is_zero() {
+                icon.into_any_element()
+            } else {
+                icon.with_animation(
+                    ("empty-folder", i),
+                    Animation::new(duration)
+                        .repeat()
+                        .with_easing(gpui_kit::bounce(gpui_kit::ease_in_out)),
+                    |icon, progress| icon.bg(rgb(0xfacc15).opacity(0.8 - 0.55 * progress)),
+                )
+                .into_any_element()
+            }
+        } else {
+            div()
+                .relative()
+                .flex_none()
+                .child(icon.group_hover("tree-row", |d| d.invisible()))
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .invisible()
+                        .group_hover("tree-row", |d| d.visible())
+                        .child(div().size(TREE_INDENT).child(run)),
+                )
+                .into_any_element()
+        };
         let actions = line().flex_none().gap_0();
         let operation = |op| Self::operation(row, op, Some(i), cx);
         let actions = if let Target::Entry(index) = row.target {
@@ -2792,23 +2831,7 @@ impl Workspace {
         line()
             .flex_1()
             .when(row.method.is_some(), |d| d.gap_1p5())
-            .child(
-                div()
-                    .relative()
-                    .flex_none()
-                    .child(icon.group_hover("tree-row", |d| d.invisible()))
-                    .child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .invisible()
-                            .group_hover("tree-row", |d| d.visible())
-                            .child(div().size(TREE_INDENT).child(run)),
-                    ),
-            )
+            .child(leading)
             .child(
                 line()
                     .relative()
@@ -2916,6 +2939,7 @@ impl Workspace {
         let max_indent = width - px(244.);
         let indent_step = TREE_INDENT.min(max_indent / 2.);
         column()
+            .track_focus(&self.tree_focus)
             .size_full()
             .relative()
             .p_2()
@@ -3232,7 +3256,7 @@ impl Workspace {
                                                 })),
                                         )
                                     })
-                                    .child(Self::tree_title(row, i, open, cx))
+                                    .child(ui.tree_title(row, i, open, cx))
                                     .when(
                                         row.depth > 0 && !matches!(row.target, Target::Entry(_)),
                                         |d| {
@@ -3731,31 +3755,42 @@ impl Workspace {
             );
         }
         if runnable {
-            if matches!(tab.document, Document::Runner) {
-                tools = tools.child(runner_mode_switch(
-                    tab.run_mode,
-                    running || self.quitting,
-                    cx,
-                ));
+            let empty =
+                matches!(tab.document, Document::Runner) && self.empty_folder(&tab.root, &tab.path);
+            if empty && !running {
+                tools = tools.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(EMPTY_FOLDER_HINT),
+                );
+            } else {
+                if matches!(tab.document, Document::Runner) {
+                    tools = tools.child(runner_mode_switch(
+                        tab.run_mode,
+                        running || self.quitting,
+                        cx,
+                    ));
+                }
+                tools = tools.child(
+                    button(
+                        "run",
+                        if matches!(tab.document, Document::Entry(_)) {
+                            "Send"
+                        } else {
+                            "Run"
+                        },
+                        cx,
+                        Workspace::run,
+                    )
+                    .icon(IconName::SendHorizontal)
+                    .with_size(gpui_kit::component::Size::Medium)
+                    .loading(running)
+                    .primary()
+                    .when(running, |b| b.info().cursor_default())
+                    .disable_if(self.quitting),
+                );
             }
-            tools = tools.child(
-                button(
-                    "run",
-                    if matches!(tab.document, Document::Entry(_)) {
-                        "Send"
-                    } else {
-                        "Run"
-                    },
-                    cx,
-                    Workspace::run,
-                )
-                .icon(IconName::SendHorizontal)
-                .with_size(gpui_kit::component::Size::Medium)
-                .loading(running)
-                .primary()
-                .when(running, |b| b.info().cursor_default())
-                .disable_if(self.quitting),
-            );
             if let Some(run) = &tab.running {
                 tools = tools.child(
                     button("stop", "Stop", cx, |ui, _, _| {
@@ -4235,10 +4270,10 @@ impl Workspace {
             if tab.running.is_some() {
                 commands.push(("Stop run", IconName::Square, Box::new(StopRun)));
             } else {
-                if matches!(
-                    tab.document,
-                    Document::File(_) | Document::Entry(_) | Document::Runner
-                ) {
+                if matches!(tab.document, Document::File(_) | Document::Entry(_))
+                    || matches!(tab.document, Document::Runner)
+                        && !self.empty_folder(&tab.root, &tab.path)
+                {
                     commands.push((
                         "Send request or run",
                         IconName::SendHorizontal,

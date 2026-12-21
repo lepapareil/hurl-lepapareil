@@ -441,5 +441,34 @@ fn visual_regression_workspace() -> anyhow::Result<()> {
     assert_eq!(icon(&capture(&mut cx)?), halfway);
     frame(&mut cx, 90)?;
     assert_eq!(icon(&capture(&mut cx)?), icon(&post));
+    let empty = dir.path().join("Empty");
+    fs::create_dir(&empty)?;
+    cx.update_window(handle, |_, w, cx| {
+        ui.update(cx, |ui, cx| {
+            ui.add_folders(vec![empty.display().to_string()], w, cx);
+        });
+    })?;
+    frame(&mut cx, 0)?;
+    let bounds = cx.update_window(handle, |_, w, cx| {
+        let i = ui.read(cx).rows.len() - 1;
+        w.find(("tree-icon", i)).bounds()
+    })?;
+    let sample = (
+        f32::from(bounds.center().x) as u32,
+        f32::from(bounds.center().y) as u32,
+    );
+    let bright = capture(&mut cx)?[sample];
+    frame(&mut cx, 900)?;
+    let dim = capture(&mut cx)?[sample];
+    assert!(
+        bright[0] > 170 && bright[1] > 140 && bright[2] < 90,
+        "{bright:?}"
+    );
+    assert!(
+        dim[0] + 60 < bright[0] && dim[1] + 50 < bright[1],
+        "{dim:?}"
+    );
+    frame(&mut cx, 900)?;
+    assert_eq!(capture(&mut cx)?[sample], bright);
     Ok(())
 }

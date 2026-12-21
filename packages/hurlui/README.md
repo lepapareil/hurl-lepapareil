@@ -89,7 +89,10 @@ Windows. Ce contrôle ne teste pas le pilote graphique.
    un `+`) crée un dossier dans le répertoire parent choisi. Si une racine ouverte
    contient déjà le dossier ajouté, Hurl UI déplie la branche correspondante au lieu
    d'ajouter une seconde racine. Par exemple, si `/tmp` est ouvert, `/tmp/test`
-   apparaît sous `/tmp`.
+   apparaît sous `/tmp`. Le panneau défile jusqu'au dossier ouvert ou créé et le
+   sélectionne sans ouvrir d'onglet. **Open folder** ne montre que les branches
+   contenant au moins un fichier `.hurl`, même dans un sous-dossier. La racine
+   choisie et les dossiers ajoutés explicitement restent visibles même vides.
    **Search Hurls folders** (dossier avec une loupe) ouvre une boîte de dialogue
    sans changer d'onglet. Choisir une racine puis cocher les dossiers contenant des
    fichiers `.hurl`. **Import** les ouvre avec leurs sous-dossiers sans copier les
@@ -110,6 +113,9 @@ Windows. Ce contrôle ne teste pas le pilote graphique.
 2. Dans **Folders**, survoler une ligne pour remplacer l'icône du dossier, du
    fichier ou le badge HTTP de la requête par **Run**. Les autres actions apparaissent à droite sans décaler
    le début du nom. Survoler un nom pour lire le chemin complet.
+   Sans fichier `.hurl`, le fond jaune de l'icône du dossier s'estompe et
+   réapparaît doucement. Une infobulle remplace **Run** et indique comment
+   l'activer : ajouter un fichier `.hurl` dans le dossier ou un de ses sous-dossiers.
    **New file** et **New subfolder** créent un élément dans le dossier de la ligne.
    **Rename** et **Reveal in file manager** sont disponibles pour les dossiers
    et les fichiers. Seuls les dossiers proposent **Options** dans l'arborescence.

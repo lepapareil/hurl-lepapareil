@@ -1,12 +1,22 @@
 use super::{Document, Tab, Target, Workspace, model};
 use hurlui_core::collection::Collection;
 use std::collections::{HashMap, HashSet};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Default)]
 pub(super) struct Inventory {
     items: HashMap<String, Target>,
     variables: HashSet<String>,
+}
+
+impl Inventory {
+    // Losing the last Hurl file must not remove its parent while the collection is open.
+    pub(super) fn folders(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        self.items.iter().filter_map(|(path, target)| match target {
+            Target::Folder => Some(PathBuf::from(path)),
+            _ => None,
+        })
+    }
 }
 
 pub(super) fn removed_items(mut previous: Inventory, current: Option<&Collection>) -> Inventory {

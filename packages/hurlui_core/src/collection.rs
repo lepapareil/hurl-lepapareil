@@ -374,7 +374,12 @@ impl ScanPass {
     }
 }
 
-fn scan_dir(dir: &Path, depth: usize, pass: &mut ScanPass, visible: &HashSet<PathBuf>) -> Scan {
+fn scan_dir(
+    dir: &Path,
+    depth: usize,
+    pass: &mut ScanPass,
+    visible: Option<&HashSet<PathBuf>>,
+) -> Scan {
     let mut scan = Scan {
         nodes: vec![],
         hurl_files: 0,
@@ -401,8 +406,12 @@ fn scan_dir(dir: &Path, depth: usize, pass: &mut ScanPass, visible: &HashSet<Pat
                     let sub = scan_dir(&path, depth + 1, pass, visible);
                     scan.hurl_files += sub.hurl_files;
                     scan.files += sub.files;
-                    // Keep empty and explicitly opened folders even without Hurl files.
-                    if sub.hurl_files > 0 || sub.files == 0 || visible.contains(&path) {
+                    // The sidebar keeps only Hurl branches and explicitly added folders.
+                    let keep = match visible {
+                        Some(paths) => !sub.nodes.is_empty() || paths.contains(&path),
+                        None => sub.hurl_files > 0 || sub.files == 0,
+                    };
+                    if keep {
                         folders.push(Node::Folder {
                             name,
                             path: display(&path),
@@ -471,14 +480,14 @@ fn summaries(entries: &[Entry]) -> Vec<EntrySummary> {
 /// of this collection (an empty one for a first scan): files which did not
 /// change since are not read again. It is left with the files of this scan.
 pub fn scan(config_dir: &Path, path: &str, cache: &mut ScanCache) -> Result<Collection, String> {
-    scan_with_folders(config_dir, path, cache, &HashSet::new())
+    scan_with_folders(config_dir, path, cache, None)
 }
 
 pub(crate) fn scan_with_folders(
     config_dir: &Path,
     path: &str,
     cache: &mut ScanCache,
-    visible: &HashSet<PathBuf>,
+    visible: Option<&HashSet<PathBuf>>,
 ) -> Result<Collection, String> {
     let root = Path::new(path);
     let mut pass = ScanPass {

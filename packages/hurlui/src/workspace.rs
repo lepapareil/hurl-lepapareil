@@ -201,6 +201,7 @@ pub struct Workspace {
     scans: HashMap<String, usize>,
     rows: Vec<Row>,
     tree_scroll: UniformListScrollHandle,
+    tree_focus: FocusHandle,
     logo_hovered: bool,
     folder_press: Option<(String, Task<()>)>,
     folder_menu: Option<(Row, Point<Pixels>)>,
@@ -309,6 +310,7 @@ impl Workspace {
             scans: HashMap::new(),
             rows: vec![],
             tree_scroll: UniformListScrollHandle::new(),
+            tree_focus: cx.focus_handle(),
             folder_press: None,
             logo_hovered: false,
             folder_menu: None,
@@ -468,17 +470,26 @@ impl Workspace {
         let (rows, filter) =
             model::rows(&self.settings, &self.folders, &self.missing_roots, &missing);
         self.file_filter = filter;
-        // A newly created file only appears once its asynchronous scan has finished.
+        // A new file or subfolder only appears once its asynchronous scan has finished.
         if let Some(selected) = &self.selected
-            && selected.target == Target::File
+            && matches!(selected.target, Target::File | Target::Folder)
         {
             let matches = |row: &Row| {
-                row.root == selected.root && row.path == selected.path && row.target == Target::File
+                row.root == selected.root
+                    && row.path == selected.path
+                    && row.target == selected.target
             };
-            if !self.rows.iter().any(matches)
-                && let Some(i) = rows.iter().position(matches)
-            {
-                self.tree_scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+            if let Some(i) = rows.iter().position(matches) {
+                let previous = self.rows.get(i).filter(|r| matches(r));
+                if selected.target == Target::Folder
+                    && previous.is_none_or(|r| r.text != rows[i].text)
+                {
+                    self.selected = Some(rows[i].clone());
+                    self.tree_scroll
+                        .scroll_to_item_strict(i, ScrollStrategy::Top);
+                } else if selected.target == Target::File && !self.rows.iter().any(matches) {
+                    self.tree_scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+                }
             }
         }
         self.rows = rows;
@@ -590,6 +601,9 @@ impl Workspace {
     }
 
     fn add_folders(&mut self, mut paths: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(focus) = paths.last().cloned() else {
+            return;
+        };
         // A single selection can contain both a root and its descendants.
         paths.sort_by_key(|path| Path::new(path).components().count());
         let mut roots = HashSet::new();
@@ -614,6 +628,9 @@ impl Workspace {
                     .expanded
                     .insert(ancestor.display().to_string(), true);
             }
+            if path != root {
+                self.settings.added_folders.insert(path);
+            }
             roots.insert(root);
         }
         self.sidebar = true;
@@ -628,9 +645,42 @@ impl Workspace {
             self.persist();
             self.refresh_rows(cx);
         }
+        let root = self.settings.collection_root(&focus).unwrap().clone();
+        self.focus_folder(root, focus, window, cx);
         for root in roots {
             self.scan(root, window, cx);
         }
+    }
+
+    fn focus_folder(
+        &mut self,
+        root: String,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(i) = self.row_index(&root, &path, Target::Folder) {
+            self.reveal_row(i);
+        } else {
+            self.selected = Some(Row {
+                depth: Path::new(&path).components().count()
+                    - Path::new(&root).components().count(),
+                text: basename(&path).into(),
+                path,
+                root,
+                target: Target::Folder,
+                method: None,
+                missing: false,
+            });
+        }
+        window.focus(&self.tree_focus, cx);
+        cx.notify();
+    }
+
+    fn empty_folder(&self, root: &str, path: &str) -> bool {
+        self.folders.get(root).is_some_and(|folder| {
+            !model::any_file(&folder.children, Path::new(path), &mut |_, _| true)
+        })
     }
 
     fn scan(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -647,15 +697,16 @@ impl Workspace {
         let core = self.core.clone();
         let root = path.clone();
         let previous = self.inventory(&root);
-        let visible = self
+        let mut visible: HashSet<_> = self
             .settings
-            .expanded
-            .keys()
+            .added_folders
+            .iter()
             .map(PathBuf::from)
             .filter(|p| p.starts_with(&root))
             .collect();
         let task = cx.background_spawn(async move {
-            let result = core.scan_with_folders(&root, &visible);
+            visible.extend(previous.folders());
+            let result = core.scan_with_folders(&root, Some(&visible));
             let missing = result.is_err() && matches!(Path::new(&root).try_exists(), Ok(false));
             let changes = history::removed_items(previous, result.as_ref().ok());
             (result, missing, changes)
@@ -1130,7 +1181,8 @@ impl Workspace {
             }
             self.push_new_entry(&row, entry, String::new(), window, cx);
         } else {
-            collection::create_folder(&parent.path, name)?;
+            let path = collection::create_folder(&parent.path, name)?;
+            self.settings.added_folders.insert(path);
         }
         self.opening = None;
         self.settings.expanded.insert(parent.path.clone(), true);
@@ -1823,6 +1875,9 @@ impl Workspace {
             items.retain(|path, _| !Path::new(path).starts_with(&row.path));
         }
         self.settings.expanded.remove(&row.path);
+        self.settings
+            .added_folders
+            .retain(|path| !Path::new(path).starts_with(&row.path));
         self.persist();
         // An older inventory must not bring back a reference that was just forgotten.
         if self.scans.contains_key(&row.root) {
@@ -1952,6 +2007,10 @@ impl Workspace {
                     })
                 };
                 self.relocate_variables(relocate);
+                self.settings.added_folders = std::mem::take(&mut self.settings.added_folders)
+                    .into_iter()
+                    .map(|path| relocate(&path).unwrap_or(path))
+                    .collect();
                 if let Some(items) = self.settings.missing_items.remove(&row.root) {
                     let items = items
                         .into_iter()
@@ -2063,6 +2122,11 @@ impl Workspace {
             }
         }
         if destructive {
+            if row.target == Target::Folder {
+                self.settings
+                    .added_folders
+                    .retain(|path| !Path::new(path).starts_with(&row.path));
+            }
             let removed_before = self
                 .tabs
                 .iter()
