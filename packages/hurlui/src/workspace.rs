@@ -59,6 +59,8 @@ struct Tab {
     document: Document,
     assist: Option<Box<assist::Assist>>,
     hide_response: bool,
+    show_whitespace: bool,
+    formatting: Option<Task<()>>,
     file_index: OnceCell<editor::FileIndex>,
     line_width: OnceCell<Pixels>,
     original: String,
@@ -197,6 +199,8 @@ pub struct Workspace {
     settings_error: Option<String>,
     folders: HashMap<String, Collection>,
     missing_roots: HashSet<String>,
+    pulse_start: Option<Instant>,
+    pulse_frame: Option<Task<()>>,
     variable_keys: HashMap<String, Vec<String>>,
     scans: HashMap<String, usize>,
     rows: Vec<Row>,
@@ -209,6 +213,7 @@ pub struct Workspace {
     file_help: Option<view::FileHelp>,
     selected: Option<Row>,
     search: Field,
+    filter_save: Option<Task<()>>,
     file_filter: FileFilter,
     source_search: search::Search,
     option_search: Field,
@@ -270,6 +275,7 @@ impl Workspace {
         cx.subscribe_in(&search, window, |ui, _, event, w, cx| match event {
             InputEvent::Change => ui.filter_changed(cx),
             InputEvent::PressEnter { .. } => {
+                ui.flush_filter();
                 if let Some(row) = ui
                     .rows
                     .iter()
@@ -306,6 +312,8 @@ impl Workspace {
             settings_error: error.clone(),
             folders: HashMap::new(),
             missing_roots: HashSet::new(),
+            pulse_start: None,
+            pulse_frame: None,
             variable_keys: HashMap::new(),
             scans: HashMap::new(),
             rows: vec![],
@@ -318,6 +326,7 @@ impl Workspace {
             file_help: None,
             selected: None,
             search,
+            filter_save: None,
             file_filter: FileFilter::All,
             source_search: search::Search::new(window, cx),
             option_search,
@@ -373,6 +382,7 @@ impl Workspace {
             for index in 0..ui.tabs.len() {
                 ui.flush_pending(index, window, cx);
             }
+            ui.flush_filter();
         });
         if !ui
             .read(cx)
@@ -434,6 +444,7 @@ impl Workspace {
     }
 
     fn persist(&mut self) {
+        self.filter_save = None;
         if let Some(e) = &self.settings_error {
             self.error = Some(e.clone());
         } else if let Err(e) = self.settings.save(&self.core.config_dir) {
@@ -441,11 +452,29 @@ impl Workspace {
         }
     }
 
+    fn flush_filter(&mut self) {
+        if self.filter_save.is_some() {
+            self.persist();
+        }
+    }
+
     fn filter_changed(&mut self, cx: &mut Context<Self>) {
         self.settings.filter = self.search.read(cx).value().to_string();
-        self.persist();
-        self.refresh_rows(cx);
+        // Apply each keystroke immediately, but write the session only once typing pauses.
+        let delay = cx
+            .background_executor()
+            .timer(std::time::Duration::from_millis(300));
+        self.filter_save = Some(cx.spawn(async move |this, cx| {
+            delay.await;
+            let _ = this.update(cx, |ui, cx| {
+                ui.persist();
+                if ui.error.is_some() {
+                    cx.notify();
+                }
+            });
+        }));
         self.tree_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.refresh_rows(cx);
         for tab in &mut self.tabs {
             if let Some(folder) = self.folders.get(&tab.root) {
                 tab.preview_folder(folder, &self.file_filter);
@@ -543,6 +572,7 @@ impl Workspace {
                                 path,
                                 depth: 0,
                                 missing: false,
+                                has_requests: false,
                                 target: Target::Folder,
                             };
                             ui.name_dialog(row, Operation::NewRoot, window, cx);
@@ -634,17 +664,8 @@ impl Workspace {
             roots.insert(root);
         }
         self.sidebar = true;
-        if self.settings.missing_only || !self.settings.filter.is_empty() {
-            self.settings.missing_only = false;
-            self.search.update(cx, |field, cx| {
-                field.set_placeholder(self.settings.filter_hint(), window, cx);
-                field.set_value("", window, cx);
-            });
-            self.filter_changed(cx);
-        } else {
-            self.persist();
-            self.refresh_rows(cx);
-        }
+        self.persist();
+        self.refresh_rows(cx);
         let root = self.settings.collection_root(&focus).unwrap().clone();
         self.focus_folder(root, focus, window, cx);
         for root in roots {
@@ -671,6 +692,7 @@ impl Workspace {
                 target: Target::Folder,
                 method: None,
                 missing: false,
+                has_requests: false,
             });
         }
         window.focus(&self.tree_focus, cx);
@@ -910,6 +932,8 @@ impl Workspace {
             document: doc,
             assist: None,
             hide_response: false,
+            show_whitespace: false,
+            formatting: None,
             file_index: OnceCell::new(),
             line_width: OnceCell::new(),
             original,
@@ -1150,26 +1174,12 @@ impl Workspace {
                 return Err("Enter a valid HTTP method".into());
             }
             let path = collection::create_file(&parent.path, name, None)?;
-            let row = Row {
-                root: parent.root.clone(),
-                text: basename(&path).into(),
-                path,
-                target: Target::File,
-                method: None,
-                depth: parent.depth + 1,
-                missing: false,
-            };
+            let row = Row::file(&parent.root, &path);
             let entry = Entry {
                 method,
                 ..Entry::default()
             };
             if self.settings.missing_only || !self.settings.filter.is_empty() {
-                self.settings.missing_only = false;
-                self.settings.filter.clear();
-                self.search.update(cx, |field, cx| {
-                    field.set_placeholder(self.settings.filter_hint(), window, cx);
-                    field.set_value("", window, cx);
-                });
                 for ancestor in Path::new(&parent.path)
                     .ancestors()
                     .take_while(|path| path.starts_with(&parent.root))
@@ -1214,6 +1224,7 @@ impl Workspace {
             target: Target::Folder,
             depth: 0,
             missing: false,
+            has_requests: false,
         };
         self.push(&row, title.into(), doc, String::new(), dirty);
     }
@@ -1871,8 +1882,27 @@ impl Workspace {
                 self.remove_tab(i);
             }
         }
+        let mut hidden = HashSet::new();
+        for tab in &self.tabs {
+            if tab.root == row.root && tab.results.saved {
+                for file in &tab.results.files {
+                    let path = Path::new(&tab.path).join(file);
+                    for item in path.ancestors().take_while(|p| p.starts_with(&row.path)) {
+                        hidden.insert(item.to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
         if let Some(items) = self.settings.missing_items.get_mut(&row.root) {
-            items.retain(|path, _| !Path::new(path).starts_with(&row.path));
+            items
+                .retain(|path, _| hidden.contains(path) || !Path::new(path).starts_with(&row.path));
+        }
+        if !hidden.is_empty() {
+            self.settings
+                .hidden_runner_items
+                .entry(row.root.clone())
+                .or_default()
+                .extend(hidden);
         }
         self.settings.expanded.remove(&row.path);
         self.settings
@@ -2018,6 +2048,15 @@ impl Workspace {
                         .collect();
                     self.settings.missing_items.insert(scan_root.clone(), items);
                 }
+                if let Some(hidden) = self.settings.hidden_runner_items.remove(&row.root) {
+                    let paths = hidden
+                        .into_iter()
+                        .map(|path| relocate(&path).unwrap_or(path))
+                        .collect();
+                    self.settings
+                        .hidden_runner_items
+                        .insert(scan_root.clone(), paths);
+                }
                 self.edits = std::mem::take(&mut self.edits)
                     .into_iter()
                     .map(|(mut key, history)| {
@@ -2086,6 +2125,7 @@ impl Workspace {
                     self.missing_roots.remove(&row.root);
                     self.settings.collections.retain(|p| p != &row.root);
                     self.settings.missing_items.remove(&row.root);
+                    self.settings.hidden_runner_items.remove(&row.root);
                     self.folders.remove(&row.root);
                 } else {
                     if Path::new(&row.path).is_dir() != (row.target == Target::Folder) {
@@ -2143,19 +2183,7 @@ impl Workspace {
         self.refresh_rows(cx);
         self.prompt = None;
         if let Some(path) = new_file {
-            self.select(
-                Row {
-                    root: row.root,
-                    text: basename(&path).into(),
-                    method: None,
-                    path,
-                    target: Target::File,
-                    depth: row.depth + 1,
-                    missing: false,
-                },
-                window,
-                cx,
-            );
+            self.select(Row::file(&row.root, &path), window, cx);
         }
         Ok(())
     }

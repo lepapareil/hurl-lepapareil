@@ -1,4 +1,4 @@
-use super::{Dirty, Document, Form, OpenAction, Row, Tab, Target, Workspace, basename, editor};
+use super::{Dirty, Document, Form, OpenAction, Row, Tab, Workspace, editor};
 use crate::results::AssertionTarget;
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::input::{InputHitArea, RopeExt};
@@ -8,7 +8,6 @@ use gpui_kit::{
     px,
 };
 use hurlui_core::hurlfile::{self, Part, SourceSpan};
-use std::path::Path;
 
 const RADIUS: Pixels = px(7.);
 
@@ -96,7 +95,7 @@ impl Tab {
             }
             (line, offset)
         } else {
-            if !state.focus_handle(cx).is_focused(w) {
+            if !state.focus_handle(cx).is_focused(w) || state.completion_menu_state().open {
                 return;
             }
             (state.cursor_position().line as usize, state.cursor())
@@ -680,7 +679,7 @@ impl Workspace {
         self.save_tab(self.active, w, cx)?;
         let tab = &mut self.tabs[self.active];
         let results = &tab.results;
-        let report = &results.reports[&results.selected];
+        let report = results.selected_report().ok_or("Select a result first")?;
         let (entry, position, check) = results
             .entries()
             .iter()
@@ -715,19 +714,10 @@ impl Workspace {
             return tab.focus_assertion(target, Some(results.test_lines[index]), w, cx);
         }
         let path = report["file"].as_str().ok_or("Missing request file")?;
-        let row = Row {
-            root: tab.root.clone(),
-            missing: false,
-            path: path.into(),
-            target: if matches!(tab.document, Document::Runner) {
-                Target::File
-            } else {
-                Target::Entry(entry)
-            },
-            text: basename(path).into(),
-            method: None,
-            depth: Path::new(path).components().count() - Path::new(&tab.root).components().count()
-                + 1,
+        let row = if matches!(tab.document, Document::Runner) {
+            Row::file(&tab.root, path)
+        } else {
+            Row::request(&tab.root, path, entry)
         };
         self.selected = Some(row.clone());
         self.open_file(row, OpenAction::Assertion(target), w, cx);

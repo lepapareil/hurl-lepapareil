@@ -64,18 +64,38 @@ fn visual_regression_missing_history() -> anyhow::Result<()> {
     cx.update(crate::init);
     let handle = cx.open_window(size(px(1100.), px(520.)), |w, cx| {
         let view = cx.new(|cx| Workspace::new(dir.path().to_owned(), w, cx));
+        Theme::update(cx, |t| t.motion.duration_slow = Duration::from_millis(300));
         screenshot_fonts(cx);
         cx.new(|cx| Root::new(view, w, cx))
     })?;
     cx.simulate_window_scale_factor_change(handle.into(), 1.);
     cx.run_until_parked();
-    cx.update_window(handle.into(), |_, w, cx| {
+    let dots = cx.update_window(handle.into(), |_, w, cx| {
         w.render_frame(cx);
         w.hover(("tab-title", 1usize), cx);
         w.render_frame(cx);
         assert!(w.find(("forget-tab", 1usize)).visible());
+        assert!(w.try_find(("missing-dot", 1usize)).is_none());
+        [2usize, 4].map(|i| {
+            let dot = w.find(("missing-dot", i)).bounds();
+            assert!(dot.right() < w.find(("missing-name", i)).bounds().left());
+            let center = dot.center();
+            (f32::from(center.x) as u32, f32::from(center.y) as u32)
+        })
     })?;
     let image = cx.capture_screenshot(handle.into())?;
+    cx.advance_clock(Duration::from_millis(750));
+    cx.update_window(handle.into(), |_, w, cx| w.render_frame(cx))?;
+    let faded = cx.capture_screenshot(handle.into())?;
+    cx.advance_clock(Duration::from_millis(750));
+    cx.update_window(handle.into(), |_, w, cx| w.render_frame(cx))?;
+    let restored = cx.capture_screenshot(handle.into())?;
+    for spot in dots {
+        let [r, g, b, _] = image[spot].0;
+        assert!(r > 200 && g > 150 && b < 100, "{:?}", image[spot]);
+        assert!(faded[spot][2] > b + 50);
+        assert_eq!(restored[spot], image[spot]);
+    }
     compare_screenshot(
         "missing-history-light.png",
         &image::imageops::crop_imm(&image, 0, 45, 1100, 250).to_image(),
@@ -90,7 +110,7 @@ fn visual_regression_workspace() -> anyhow::Result<()> {
     fs::create_dir(&root)?;
     fs::write(
         root.join("list.hurl"),
-        "GET https://example.org/orders\nX-Mode: {{mode}}\nHTTP 200\n[Asserts]\nstatus == 200\n",
+        "GET https://example.org/orders\nX-Mode: {{mode}}\nHTTP 200\n[Asserts]\nstatus == 200\n#\tCheck status",
     )?;
     fs::write(
         root.join("update.hurl"),
@@ -200,7 +220,39 @@ fn visual_regression_workspace() -> anyhow::Result<()> {
         assert!(w.find(("tab-variables", 0usize)).visible());
         assert!(w.find("run").bounds().right() < w.find("clear-results").bounds().left());
     })?;
+    let plain = capture(&mut cx)?;
+    cx.update_window(handle, |_, w, cx| {
+        let toggle = w.find("show-whitespace").bounds();
+        assert!(w.find("format-file").bounds().right() <= toggle.left());
+        assert!(toggle.right() <= w.find("undo").bounds().left());
+        w.click("show-whitespace", cx);
+        w.pointer_move(point(px(10.), px(700.)), None, cx);
+    })?;
+    frame(&mut cx, 350)?;
     let linked = capture(&mut cx)?;
+    cx.update_window(handle, |_, _, cx| {
+        let crate::workspace::Document::File(code) = &ui.read(cx).tabs[0].document else {
+            panic!("expected file editor")
+        };
+        let editor = code.read(cx);
+        let text = editor.value();
+        for ch in [' ', '\t', '\n'] {
+            let i = text.find(ch).unwrap();
+            let at = editor.range_to_bounds(&(i..i)).unwrap();
+            let x = f32::from(at.left()) as u32;
+            let y = f32::from(at.top()) as u32;
+            assert!(
+                (x..x + 9)
+                    .any(|x| (y..f32::from(at.bottom()) as u32)
+                        .any(|y| plain[(x, y)] != linked[(x, y)])),
+                "missing mark for {ch:?}"
+            );
+        }
+        assert_eq!(
+            text.as_ref(),
+            fs::read_to_string(root.join("list.hurl")).unwrap()
+        );
+    })?;
     cx.update_window(handle, |_, w, _| {
         let tab = w.find(("tab-strip", 0usize)).bounds();
         let x = f32::from(tab.center().x) as u32;
@@ -217,9 +269,16 @@ fn visual_regression_workspace() -> anyhow::Result<()> {
     })?;
     compare_screenshot("file-linked-light.png", &linked)?;
 
-    cx.update_window(handle, |_, w, cx| w.click("expand-request", cx))?;
+    cx.update_window(handle, |_, w, cx| {
+        w.click("show-whitespace", cx);
+        w.click("expand-request", cx);
+    })?;
     frame(&mut cx, 350)?;
-    cx.update_window(handle, |_, w, cx| w.click(("section", 1usize), cx))?;
+    cx.update_window(handle, |_, w, cx| {
+        assert!(w.try_find("show-whitespace").is_none());
+        assert!(w.try_find("format-file").is_none());
+        w.click(("section", 1usize), cx);
+    })?;
     frame(&mut cx, 350)?;
     compare_screenshot("request-light.png", &capture(&mut cx)?)?;
 
@@ -248,6 +307,10 @@ fn visual_regression_workspace() -> anyhow::Result<()> {
                 });
                 tab.results.insert(i, report, w, cx);
             }
+            tab.results.files.push("archive/empty.hurl".into());
+            tab.results.insert(2, serde_json::json!({
+                "success": true, "cancelled": false, "durationMs": 0, "entries": []
+            }), w, cx);
             tab.message = tab.results.folder_summary();
             cx.notify();
         });
@@ -256,6 +319,12 @@ fn visual_regression_workspace() -> anyhow::Result<()> {
     let runner = capture(&mut cx)?;
     let spot = cx.update_window(handle, |_, w, _| {
         assert_eq!(w.find("result-banner").label(), Some("Passed"));
+        let empty = w.find(("file-status", 2usize)).bounds();
+        assert!(empty.right() < w.find(("runner-path", 2usize)).bounds().left());
+        assert_eq!(
+            empty.size.height,
+            w.find(("file-status", 0usize)).bounds().size.height
+        );
         assert_eq!(
             w.find(("tab-status", 2usize)).label(),
             Some("1 test failed")

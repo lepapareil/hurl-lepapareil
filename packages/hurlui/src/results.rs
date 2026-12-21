@@ -7,7 +7,7 @@ use gpui_kit::{App, AppContext, Entity, HighlightStyle, Hsla, Image, ImageFormat
 use html5ever::{parse_document, serialize, tendril::TendrilSink};
 use markup5ever_rcdom::{NodeData, RcDom, SerializableHandle};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 use std::path::Path;
 use std::rc::Rc;
@@ -69,11 +69,16 @@ pub struct FolderRequest {
 #[derive(Default)]
 pub struct Results {
     pub files: Vec<String>,
+    // A partial run can be displayed while the tab still owns an older saved run.
+    pub saved: bool,
+    // Unlike skipped files, explicitly cleared files are ready even after Stop.
+    pub cleared: HashSet<String>,
     pub folder_rows: Vec<FolderRow>,
     pub folder_scroll: gpui_kit::UniformListScrollHandle,
     pub selected_entry: Option<usize>,
     pub passed: usize,
     pub failed: usize,
+    pub no_entry: usize,
     passed_tests: usize,
     failed_tests: usize,
     cancelled: bool,
@@ -81,7 +86,7 @@ pub struct Results {
     retained_bytes: usize,
     // Keep file order even when a later file completes first.
     pub reports: BTreeMap<usize, Value>,
-    pub selected: usize,
+    pub selected: Option<usize>,
     pub call: usize,
     pub show_request: bool,
     pub show_variables: bool,
@@ -291,6 +296,12 @@ pub fn outcome(report: &Value) -> &'static str {
     }
 }
 
+pub fn no_entry(report: &Value) -> bool {
+    report["success"] == true
+        && report["cancelled"] != true
+        && report["entries"].as_array().is_some_and(Vec::is_empty)
+}
+
 pub fn summary(report: &Value) -> String {
     let status = outcome(report);
     format!(
@@ -302,7 +313,7 @@ pub fn summary(report: &Value) -> String {
 
 impl Results {
     pub fn test_status(&self) -> Option<(bool, String)> {
-        if self.cancelled || self.reports.len() != self.files.len().max(1) {
+        if self.cancelled || self.reports.len() + self.cleared.len() != self.files.len().max(1) {
             return None;
         }
         let (count, status) = if self.failed_tests > 0 {
@@ -345,14 +356,12 @@ impl Results {
     pub fn restore(
         &mut self,
         files: Vec<String>,
-        reports: Vec<Value>,
+        reports: Vec<Option<Value>>,
         folder: Option<&hurlui_core::collection::Collection>,
         root: &str,
     ) {
         self.files = files;
-        if !self.files.is_empty()
-            && let Some(folder) = folder
-        {
+        if !self.files.is_empty() {
             // Preserve the run's order and filter, even if the current scan differs.
             let root = Path::new(root);
             let mut slots: HashMap<_, _> = self
@@ -361,15 +370,24 @@ impl Results {
                 .enumerate()
                 .map(|(i, file)| (root.join(file), i))
                 .collect();
-            crate::model::files(&folder.children, root, &mut |path, entries| {
-                if let Some(file) = slots.remove(Path::new(path)) {
-                    self.add_rows(file, entries);
-                }
-            });
+            if let Some(folder) = folder {
+                crate::model::files(&folder.children, root, &mut |path, entries| {
+                    if let Some(file) = slots.remove(Path::new(path)) {
+                        self.add_rows(file, entries);
+                    }
+                });
+            }
+            for file in slots.into_values() {
+                self.add_rows(file, &[]);
+            }
             self.folder_rows.sort_by_key(|row| row.file);
         }
         for (slot, report) in reports.into_iter().enumerate() {
-            self.add_report(slot, report);
+            if let Some(report) = report {
+                self.add_report(slot, report);
+            } else {
+                self.cleared.insert(self.files[slot].clone());
+            }
         }
     }
 
@@ -438,19 +456,90 @@ impl Results {
     }
 
     pub fn folder_summary(&self) -> String {
-        let stopped = self.passed + self.failed < self.files.len();
+        let stopped = self.cancelled || self.reports.len() + self.cleared.len() < self.files.len();
         format!(
-            "{}{} files  {} passed  {} failed  {} ms",
+            "{}{} files  {} passed  {} failed  {} no entry  {} ms",
             if stopped { "Stopped  " } else { "" },
             self.files.len(),
             self.passed,
             self.failed,
+            self.no_entry,
             self.duration_ms
         )
     }
 
+    pub fn clear_folder_file(
+        &mut self,
+        file: usize,
+        missing: bool,
+        selected: Option<usize>,
+        folder: Option<&hurlui_core::collection::Collection>,
+        root: &str,
+    ) {
+        self.folder_rows.retain_mut(|row| {
+            if row.file == file {
+                return false;
+            }
+            if missing && row.file > file {
+                row.file -= 1;
+            }
+            true
+        });
+        if missing {
+            self.cleared.remove(&self.files.remove(file));
+        } else {
+            self.cleared.insert(self.files[file].clone());
+            let path = Path::new(root).join(&self.files[file]);
+            let mut found = false;
+            if let Some(folder) = folder {
+                found = crate::model::any_file(&folder.children, &path, &mut |_, entries| {
+                    self.add_rows(file, entries);
+                    true
+                });
+            }
+            if !found {
+                self.add_rows(file, &[]);
+            }
+            self.folder_rows.sort_by_key(|row| row.file);
+        }
+        self.reports.remove(&file);
+        let reports = std::mem::take(&mut self.reports);
+        if self.selected == Some(file) {
+            *self = Self {
+                files: std::mem::take(&mut self.files),
+                saved: self.saved,
+                cleared: std::mem::take(&mut self.cleared),
+                folder_rows: std::mem::take(&mut self.folder_rows),
+                folder_scroll: self.folder_scroll.clone(),
+                duration_ms: self.duration_ms,
+                pane: self.pane,
+                ..Self::default()
+            };
+        }
+        self.selected = selected;
+        self.passed = 0;
+        self.failed = 0;
+        self.no_entry = 0;
+        self.cancelled = false;
+        self.passed_tests = 0;
+        self.failed_tests = 0;
+        for (index, report) in reports {
+            let index = if missing && index > file {
+                index - 1
+            } else {
+                index
+            };
+            self.count_report(&report);
+            self.reports.insert(index, report);
+        }
+    }
+
+    pub fn selected_report(&self) -> Option<&Value> {
+        self.reports.get(&self.selected?)
+    }
+
     pub fn entries(&self) -> &[Value] {
-        let Some(report) = self.reports.get(&self.selected) else {
+        let Some(report) = self.selected_report() else {
             return &[];
         };
         let entries = list(&report["entries"]);
@@ -464,7 +553,8 @@ impl Results {
         if self.selected_entry.is_some() {
             self.entries()[0]["failed"] == true
         } else {
-            self.reports[&self.selected]["success"] == false
+            self.selected_report()
+                .is_some_and(|report| report["success"] == false)
         }
     }
 
@@ -489,7 +579,7 @@ impl Results {
         window: &mut Window,
         cx: &mut App,
     ) {
-        self.selected = index;
+        self.selected = Some(index);
         self.selected_entry = exchange.map(|(entry, _)| entry);
         self.show_request = false;
         let count = self.calls().count();
@@ -524,6 +614,14 @@ impl Results {
     }
 
     fn add_report(&mut self, index: usize, report: Value) {
+        self.count_report(&report);
+        if !self.files.is_empty() {
+            self.update_folder_rows(index, &report);
+        }
+        self.reports.insert(index, report);
+    }
+
+    fn count_report(&mut self, report: &Value) {
         // One test per Hurl entry, not per redirect or assertion.
         let entries = list(&report["entries"]);
         if report["cancelled"] == true {
@@ -538,14 +636,14 @@ impl Results {
             self.failed_tests += failures.max(1);
         }
         if !self.files.is_empty() {
-            if report["success"] == true {
+            if no_entry(report) {
+                self.no_entry += 1;
+            } else if report["success"] == true {
                 self.passed += 1;
             } else if report["cancelled"] != true {
                 self.failed += 1;
             }
-            self.update_folder_rows(index, &report);
         }
-        self.reports.insert(index, report);
     }
 
     pub fn refresh(&mut self, window: &mut Window, cx: &mut App) {
@@ -556,7 +654,7 @@ impl Results {
         self.notice = None;
         self.output = None;
         self.language = "text";
-        let Some(report) = self.reports.get(&self.selected) else {
+        let Some(report) = self.selected.and_then(|i| self.reports.get(&i)) else {
             return;
         };
         if !self.show_request && self.pane == Pane::Timeline && self.timeline.rows.is_empty() {

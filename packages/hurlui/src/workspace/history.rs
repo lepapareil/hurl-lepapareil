@@ -80,8 +80,16 @@ impl Workspace {
     pub(super) fn update_missing(&mut self, root: &str, changes: Inventory, root_missing: bool) {
         let mut changed = false;
         if !root_missing {
+            if let Some(hidden) = self.settings.hidden_runner_items.get_mut(root) {
+                let before = hidden.len();
+                hidden.retain(|path| changes.items.contains_key(path));
+                changed = hidden.len() != before;
+                if hidden.is_empty() {
+                    self.settings.hidden_runner_items.remove(root);
+                }
+            }
             if changes.items.is_empty() {
-                changed = self.settings.missing_items.remove(root).is_some();
+                changed |= self.settings.missing_items.remove(root).is_some();
             } else if self.settings.missing_items.get(root) != Some(&changes.items) {
                 self.settings
                     .missing_items

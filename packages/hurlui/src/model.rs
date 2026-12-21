@@ -18,6 +18,9 @@ pub struct Settings {
     pub added_folders: HashSet<String>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     pub missing_items: HashMap<String, HashMap<String, Target>>,
+    /// Paths dismissed in Folders but still referenced by a saved runner.
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub hidden_runner_items: HashMap<String, HashSet<String>>,
     pub open_tabs: Vec<SavedTab>,
     pub filter: String,
     pub regex_mode: bool,
@@ -420,19 +423,28 @@ pub struct Row {
     pub method: Option<String>,
     pub depth: usize,
     pub missing: bool,
+    pub has_requests: bool,
 }
 
 impl Row {
-    pub fn request(root: &str, path: &str, index: usize) -> Self {
+    pub fn file(root: &str, path: &str) -> Self {
         Self {
             root: root.into(),
             path: path.into(),
-            target: Target::Entry(index),
+            target: Target::File,
             missing: false,
+            has_requests: false,
             method: None,
             text: basename(path).into(),
-            depth: Path::new(path).components().count() - Path::new(root).components().count() + 1,
+            depth: Path::new(path).components().count() - Path::new(root).components().count(),
         }
+    }
+
+    pub fn request(root: &str, path: &str, index: usize) -> Self {
+        let mut row = Self::file(root, path);
+        row.target = Target::Entry(index);
+        row.depth += 1;
+        row
     }
 
     pub fn expanded(&self, settings: &Settings) -> bool {
@@ -499,9 +511,6 @@ pub fn rows(
             None => format!("{} (unavailable)", basename(root)),
         };
         let matched = search.as_ref().is_none_or(|re| re.is_match(&text));
-        if missing_root && !matched && !search.as_ref().is_some_and(|re| re.is_match(root)) {
-            continue;
-        }
         rows.push(Row {
             root: root.clone(),
             path: root.clone(),
@@ -510,11 +519,15 @@ pub fn rows(
             target: Target::Folder,
             depth: 0,
             missing: missing_root,
+            has_requests: false,
         });
-        if let Some(folder) = folder
-            && (settings.missing_only || search.is_some() || rows[first].expanded(settings))
+        if missing_root
+            || (folder.is_some()
+                && (settings.missing_only || search.is_some() || rows[first].expanded(settings)))
         {
-            if !settings.missing_only {
+            if let Some(folder) = folder
+                && !settings.missing_only
+            {
                 children(
                     &mut rows,
                     settings,
@@ -535,31 +548,59 @@ pub fn rows(
                 paths.insert(root.clone(), files);
             }
             // Merge history only after collecting runnable files from the scan.
+            let hidden = settings.hidden_runner_items.get(root);
             let history = settings
                 .missing_items
                 .get(root)
                 .into_iter()
                 .flatten()
+                .filter(|(path, _)| !hidden.is_some_and(|paths| paths.contains(*path)))
                 .map(|(path, target)| (path.as_str(), *target));
             let tabs = missing
                 .iter()
                 .filter(|(collection, _, _)| *collection == root)
                 .map(|&(_, path, target)| (path, target));
-            for (path, target) in history.chain(tabs) {
-                if !(settings.hide_files && target == Target::File) {
-                    insert_missing(
-                        &mut rows,
-                        first,
-                        folder,
-                        path,
-                        target,
-                        settings,
-                        search.as_ref(),
-                    );
+            let mut history = history.chain(tabs).peekable();
+            if history.peek().is_some() {
+                let scanned = rows.len();
+                let mut seen: HashSet<_> = rows[first..].iter().map(|r| r.path.clone()).collect();
+                for (path, target) in history {
+                    if !(settings.hide_files && target == Target::File) {
+                        insert_missing(
+                            &mut rows,
+                            first,
+                            folder,
+                            (path, target),
+                            settings,
+                            search.as_ref(),
+                            &mut seen,
+                        );
+                    }
+                }
+                if rows.len() != scanned {
+                    // A stable sort keeps the requests of a file in source order.
+                    rows[first + 1..].sort_by_cached_key(|row| {
+                        let mut key = Vec::new();
+                        for path in Path::new(&row.path)
+                            .ancestors()
+                            .take_while(|p| *p != Path::new(root))
+                        {
+                            let name = path.file_name().unwrap_or_default().to_string_lossy();
+                            let folder = !key.is_empty() || row.target == Target::Folder;
+                            key.push((folder, name.to_lowercase(), name.into_owned()));
+                        }
+                        key.reverse();
+                        key
+                    });
                 }
             }
         }
-        if settings.missing_only && !missing_root && rows.len() == first + 1 {
+        if rows.len() == first + 1
+            && ((settings.missing_only && !missing_root)
+                || (missing_root
+                    && !matched
+                    && !search.as_ref().is_some_and(|re| re.is_match(root))))
+        {
             rows.pop();
         }
     }
@@ -575,26 +616,27 @@ pub fn rows(
 fn insert_missing(
     rows: &mut Vec<Row>,
     root: usize,
-    folder: &Collection,
-    path: &str,
-    target: Target,
+    folder: Option<&Collection>,
+    (path, target): (&str, Target),
     settings: &Settings,
     search: Option<&Regex>,
+    seen: &mut HashSet<String>,
 ) {
     let branch: Vec<_> = Path::new(path)
         .ancestors()
-        .take_while(|p| *p != Path::new(&folder.path))
+        .take_while(|p| *p != Path::new(&rows[root].path))
         .filter_map(Path::to_str)
         .collect();
     if search.is_some_and(|re| {
-        !re.is_match(&folder.name)
-            && !re.is_match(path)
-            && !branch.iter().any(|p| re.is_match(basename(p)))
+        !re.is_match(&rows[root].text)
+            && !branch
+                .iter()
+                .any(|p| re.is_match(p) || re.is_match(basename(p)))
     }) {
         return;
     }
     // A refresh may have found the file again. Check before adding any parent rows.
-    let mut nodes = folder.children.as_slice();
+    let mut nodes = folder.map_or(&[][..], |folder| folder.children.as_slice());
     let mut existing = 0;
     for &item in branch.iter().rev() {
         match nodes.iter().find(|n| node_path(n) == item) {
@@ -606,51 +648,33 @@ fn insert_missing(
             None => break,
         };
     }
-    let mut parent = root;
     for (index, item) in branch.into_iter().rev().enumerate() {
         let kind = if item == path { target } else { Target::Folder };
-        let depth = rows[parent].depth + 1;
-        let name = basename(item);
-        let key = (kind == Target::File, name.to_lowercase());
-        let mut at = parent + 1;
-        while let Some(row) = rows.get(at) {
-            if row.depth < depth
-                || (row.depth == depth
-                    && (row.path == item
-                        || (row.target == Target::File, row.text.to_lowercase()) > key))
-            {
-                break;
-            }
-            at += 1;
-        }
-        if rows.get(at).is_none_or(|row| row.path != item) {
-            rows.insert(
-                at,
-                Row {
-                    root: folder.path.clone(),
-                    path: item.into(),
-                    text: name.into(),
-                    target: kind,
-                    depth,
-                    method: None,
-                    missing: index >= existing
-                        && settings
-                            .missing_items
-                            .get(&folder.path)
-                            .is_none_or(|items| {
-                                !items.contains_key(path) || items.contains_key(item)
-                            }),
-                },
-            );
+        let missing = rows[root].missing
+            || (index >= existing
+                && settings
+                    .missing_items
+                    .get(&rows[root].path)
+                    .is_none_or(|items| !items.contains_key(path) || items.contains_key(item)));
+        if seen.insert(item.into()) {
+            rows.push(Row {
+                root: rows[root].path.clone(),
+                path: item.into(),
+                text: basename(item).into(),
+                target: kind,
+                depth: index + 1,
+                method: None,
+                missing,
+                has_requests: false,
+            });
         }
         if search.is_none()
             && !settings.missing_only
-            && !rows[at].missing
-            && !rows[at].expanded(settings)
+            && !missing
+            && !settings.expanded.get(item).copied().unwrap_or(false)
         {
             return;
         }
-        parent = at;
     }
 }
 
@@ -678,6 +702,7 @@ fn children(
             method: None,
             depth,
             missing: false,
+            has_requests: matches!(node, Node::File { entries, .. } if !entries.is_empty()),
             target: if matches!(node, Node::File { .. }) {
                 Target::File
             } else {
@@ -716,6 +741,7 @@ fn children(
                                 target: Target::Entry(entry.index),
                                 depth: depth + 1,
                                 missing: false,
+                                has_requests: false,
                             });
                         }
                     }

@@ -92,6 +92,7 @@ impl SavedTab {
         let row = Row {
             path: self.path.clone(),
             missing,
+            has_requests: false,
             root: self.root.clone(),
             target,
             method: None,
@@ -217,8 +218,18 @@ impl Workspace {
                 .filter_map(|saved| {
                     let result = match saved.load(&syntax, &binary) {
                         Ok(None) => return None,
-                        Ok(Some(tab @ Restored::Missing(..))) => Ok((tab, Ok(None))),
-                        Ok(Some(tab)) => Ok((tab, index.read_run(&config, &saved))),
+                        Ok(Some(tab @ Restored::Missing(..))) if saved.kind != TabKind::Runner => {
+                            Ok((tab, Ok(None)))
+                        }
+                        Ok(Some(tab)) => {
+                            let run = index.read_run(&config, &saved).map(|run| {
+                                run.map(|(id, run)| {
+                                    let missing = run.missing_items(&saved);
+                                    (id, run, missing)
+                                })
+                            });
+                            Ok((tab, run))
+                        }
                         Err(error) => Err(error),
                     };
                     Some((saved, result))
@@ -238,6 +249,7 @@ impl Workspace {
                 let opening = ui.opening.take();
                 let prompt = ui.prompt.take();
                 let mut active = None;
+                let mut history_changed = false;
                 // Saved sessions list tabs in their visual, left-to-right order.
                 for (saved, result) in loaded.into_iter().rev() {
                     if saved.kind == TabKind::VariableFile
@@ -283,8 +295,21 @@ impl Workspace {
                         ui.tabs[ui.active].saved_run = ui.run_index.id_for(&saved);
                     }
                     match run {
-                        Ok(Some((id, run))) => {
+                        Ok(Some((id, run, missing))) => {
                             let tab = &mut ui.tabs[ui.active];
+                            if !missing.is_empty() {
+                                let items = ui
+                                    .settings
+                                    .missing_items
+                                    .entry(tab.root.clone())
+                                    .or_default();
+                                for (path, target) in missing {
+                                    history_changed |= items.insert(path, target) != Some(target);
+                                }
+                            }
+                            if matches!(tab.document, Document::Missing(TabKind::Runner, _)) {
+                                tab.document = Document::Runner;
+                            }
                             let folder = ui.folders.get(&tab.root);
                             tab.restore_run(id, run, folder, w, cx);
                         }
@@ -299,6 +324,9 @@ impl Workspace {
                 }
                 ui.opening = opening;
                 ui.prompt = prompt;
+                if history_changed {
+                    ui.persist();
+                }
                 ui.refresh_rows(cx);
                 if let Some(index) = current.or(active) {
                     ui.active = index;

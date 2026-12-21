@@ -1,4 +1,4 @@
-use super::{Cx, Form, Results, TREE_INDENT, Workspace, editor, longest_line};
+use super::{Cx, Form, TREE_INDENT, Workspace, editor, longest_line};
 use gpui_kit::base::{ResizeHandleState, TestSupportExt};
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::resizable::{
@@ -52,7 +52,7 @@ impl Fit {
         }
         let results = &tab.results;
         if !vertical {
-            return runner_width(results, w, cx);
+            return runner_width(ui, w, cx);
         }
         if results.folder_rows.is_empty() {
             return min_height;
@@ -175,7 +175,9 @@ fn tree_width(ui: &Workspace, w: &Window, cx: &App) -> Pixels {
         .unwrap_or_default()
 }
 
-fn runner_width(results: &Results, w: &Window, cx: &App) -> Pixels {
+fn runner_width(ui: &Workspace, w: &Window, cx: &App) -> Pixels {
+    let tab = &ui.tabs[ui.active];
+    let results = &tab.results;
     let small = w.rem_size() * 0.75;
     let width = results
         .folder_rows
@@ -197,7 +199,8 @@ fn runner_width(results: &Results, w: &Window, cx: &App) -> Pixels {
                 }
                 width
             } else {
-                let mut width = px(80.)
+                let mut width = px(16.)
+                    + super::FILE_STATUS_WIDTH
                     + text_width(
                         &results.files[row.file],
                         w.rem_size() * 0.875,
@@ -214,6 +217,13 @@ fn runner_width(results: &Results, w: &Window, cx: &App) -> Pixels {
                             w,
                             cx,
                         );
+                }
+                let missing = ui.runner_file_missing(tab, row.file);
+                if !missing {
+                    width += px(8.) + super::FOLDER_OPEN_SIZE;
+                }
+                if report.is_some() || missing {
+                    width += px(8.) + super::FOLDER_OPEN_SIZE;
                 }
                 width
             }

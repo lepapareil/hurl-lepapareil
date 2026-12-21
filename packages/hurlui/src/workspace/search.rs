@@ -1,4 +1,4 @@
-use super::{Dirty, Document, Field, OpenAction, Row, Target, Workspace, basename, editor, model};
+use super::{Dirty, Document, Field, OpenAction, Row, Workspace, editor, model};
 use gpui_kit::component::input::{InputEvent, RopeExt};
 use gpui_kit::{AppContext, Context, Task, Window};
 use hurlui_core::collection;
@@ -157,16 +157,7 @@ impl Workspace {
         if !self.settings.collections.contains(&hit.root) {
             return Err("Folder closed. Search again.".into());
         }
-        let row = Row {
-            root: hit.root.clone(),
-            missing: false,
-            path: hit.path.clone(),
-            target: Target::File,
-            text: basename(&hit.path).into(),
-            method: None,
-            depth: Path::new(&hit.path).components().count()
-                - Path::new(&hit.root).components().count(),
-        };
+        let row = Row::file(&hit.root, &hit.path);
         self.selected = Some(row.clone());
         self.open_file(row, OpenAction::View(Some(hit.line)), w, cx);
         Ok(())

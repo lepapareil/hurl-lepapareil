@@ -1,6 +1,6 @@
 use super::{Document, Form, Pair, Tab, Workspace, editor, model};
 use gpui_kit::component::input::{Rope, RopeExt};
-use gpui_kit::{Context, Focusable, Window};
+use gpui_kit::{AppContext, Context, Focusable, Window};
 use hurlui_core::{collection::Variable, hurlfile, options};
 use std::{collections::HashSet, ops::Range, time::Duration};
 
@@ -313,6 +313,60 @@ impl Tab {
 }
 
 impl Workspace {
+    pub(super) fn format_file(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let i = self.active;
+        self.save_tab(i, w, cx)?;
+        let tab = &mut self.tabs[i];
+        let Document::File(editor) = &tab.document else {
+            return Err("Select a Hurl file to format".into());
+        };
+        let editor = editor.clone();
+        let path = tab.path.clone();
+        let source = tab.original.clone();
+        let syntax = self.syntax.clone();
+        let binary = self.settings.prefs.hurl_path.clone();
+        let task = cx.background_spawn(async move {
+            let formatted = syntax.format(&binary, &source);
+            (source, formatted)
+        });
+        tab.formatting = Some(cx.spawn_in(w, async move |this, cx| {
+            let (source, formatted) = task.await;
+            let _ = this.update_in(cx, |ui, w, cx| {
+                let Some(i) = ui.tabs.iter().position(
+                    |tab| matches!(&tab.document, Document::File(code) if *code == editor),
+                ) else {
+                    return;
+                };
+                ui.tabs[i].formatting = None;
+                let result = formatted.and_then(|formatted| {
+                    let tab = &ui.tabs[i];
+                    if tab.path != path || tab.original != source || tab.dirty.get() {
+                        return Err("File changed while formatting. Try again.".into());
+                    }
+                    if source != formatted {
+                        let before = Version::text(&source, None);
+                        let after = Version::text(&formatted, Some(&before));
+                        ui.commit(i, &after, true, w, cx)?;
+                        ui.edits
+                            .entry(Key::Hurl(path))
+                            .or_default()
+                            .record(vec![before, after]);
+                    }
+                    Ok(())
+                });
+                if let Err(error) = result {
+                    ui.error = Some(error);
+                }
+                cx.notify();
+            });
+        }));
+        Ok(())
+    }
+
     pub(crate) fn stage_input(&mut self, dirty: &editor::Dirty, inputs: editor::Inputs) {
         if let Some(i) = self
             .tabs

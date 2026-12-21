@@ -459,8 +459,8 @@ fn scan_dir(
     }
     folders.sort_by_key(key);
     files.sort_by_key(key);
-    scan.nodes = folders;
-    scan.nodes.extend(files);
+    scan.nodes = files;
+    scan.nodes.extend(folders);
     scan
 }
 

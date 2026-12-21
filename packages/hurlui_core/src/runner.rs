@@ -340,6 +340,30 @@ pub struct Hurlfmt {
 }
 
 impl Hurlfmt {
+    /// Format a private copy so the editor can check for intervening edits before saving.
+    pub fn format(&self, hurl_path: &str, text: &str) -> Result<String, String> {
+        let binary = self
+            .locate(hurl_path)
+            .ok_or("hurlfmt unavailable: file not formatted")?;
+        let dir = run_dir()?;
+        let path = dir.path().join("input.hurl");
+        fs::write(&path, text).map_err(|e| format!("Cannot prepare file for hurlfmt: {e}"))?;
+        let out = command(&binary)
+            .arg("--in-place")
+            .arg(&path)
+            .output()
+            .map_err(|e| format!("Cannot start hurlfmt: {e}"))?;
+        if !out.status.success() {
+            let message = String::from_utf8_lossy(&out.stderr);
+            return Err(format!(
+                "hurlfmt exited with {}: {}",
+                out.status,
+                message.trim()
+            ));
+        }
+        fs::read_to_string(&path).map_err(|e| format!("Cannot read hurlfmt output: {e}"))
+    }
+
     /// Location of `hurlfmt` for this `hurlPath` preference (see
     /// [`locate_hurlfmt`]).
     pub fn locate(&self, hurl_path: &str) -> Option<PathBuf> {

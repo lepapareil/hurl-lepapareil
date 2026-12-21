@@ -25,7 +25,7 @@ packages/hurlui/target/release/hurlui
 Le [workspace de l'interface](Cargo.toml) contient `hurlui` et `hurlui_core`.
 Il ne compile ni n'embarque les exécutables CLI. Sans eux on peut ouvrir et
 éditer des fichiers, mais il faut `hurl` pour exécuter les requêtes et
-`hurlfmt` pour les diagnostics de syntaxe et l'import cURL.
+`hurlfmt` pour les diagnostics de syntaxe, le formatage et l'import cURL.
 
 Pour créer les distributions de l'interface dans `packages/hurlui/target/upload/`,
 lancer `bin/release/create_hurlui_packages.sh` sous macOS (archive) ou Ubuntu
@@ -93,6 +93,7 @@ Windows. Ce contrôle ne teste pas le pilote graphique.
    sélectionne sans ouvrir d'onglet. **Open folder** ne montre que les branches
    contenant au moins un fichier `.hurl`, même dans un sous-dossier. La racine
    choisie et les dossiers ajoutés explicitement restent visibles même vides.
+   À chaque niveau, les fichiers apparaissent avant les sous-dossiers.
    **Search Hurls folders** (dossier avec une loupe) ouvre une boîte de dialogue
    sans changer d'onglet. Choisir une racine puis cocher les dossiers contenant des
    fichiers `.hurl`. **Import** les ouvre avec leurs sous-dossiers sans copier les
@@ -107,6 +108,9 @@ Windows. Ce contrôle ne teste pas le pilote graphique.
    l'historique, en gardant leurs dossiers parents pour les situer.
    Il se combine au texte ou à la regex. Dans ce mode, le runner de dossier
    n'a aucun fichier à exécuter.
+   Les fichiers absents connus par le dernier lancement d'un dossier restent
+   recherchables par nom ou chemin, même après avoir effacé puis réappliqué
+   le filtre. Ils ne sont jamais inclus dans un nouveau lancement.
    `Ctrl+P` place le curseur dans le filtre ;
    `Entrée` ouvre la première requête visible ou, à défaut, le premier fichier.
    **Refresh** relit l'arborescence.
@@ -131,8 +135,10 @@ Windows. Ce contrôle ne teste pas le pilote graphique.
    Pour un fichier, choisir aussi la méthode HTTP (`GET` par défaut). L'extension
    `.hurl` est ajoutée si nécessaire. Le fichier est créé vide et le formulaire
    de la première requête s'ouvre directement : saisir l'URL suffit.
-   L'arborescence efface le filtre, déplie le dossier et défile jusqu'au nouveau
-   fichier surligné. Pour ajouter une requête à un fichier existant, cliquer sur
+   Les actions sur les fichiers et dossiers conservent le filtre et ses modes.
+   Si le nouveau fichier ne correspond pas au filtre, il reste masqué dans
+   l'arborescence jusqu'à ce que vous modifiiez ou effaciez le filtre.
+   Pour ajouter une requête à un fichier existant, cliquer sur
    **New request** (`+`) à droite de son nom.
 
    Par défaut, seuls les dossiers et fichiers sont visibles. Dans **View**
@@ -143,7 +149,8 @@ Windows. Ce contrôle ne teste pas le pilote graphique.
 
    Cliquer sur le nom d'un dossier ouvre son **Folder run** sans lancer
    d'exécution. Cliquer sur un fichier ouvre l'éditeur. Le chevron déplie
-   ou replie la ligne sans ouvrir d'onglet. Les onglets reprennent les icônes
+   ou replie la ligne sans ouvrir d'onglet. Avec **Show requests**, un tiret
+   remplace le chevron des fichiers sans requête. Les onglets reprennent les icônes
    de l'arborescence : dossier pour le runner, fichier pour l'éditeur brut,
    méthode HTTP pour une requête. Chaque méthode proposée a sa propre couleur,
    reprise par le point du formulaire et les badges de l'arborescence, des onglets
@@ -167,7 +174,9 @@ Windows. Ce contrôle ne teste pas le pilote graphique.
    fichier. Dans l'arborescence, **Run file** ouvre ou réactive l'onglet du
    fichier et exécute toutes ses requêtes, sans déplier ni replier la ligne.
    Un clic court sur **Run folder** lance à la suite les fichiers `.hurl`
-   du dossier et de ses sous-dossiers, même si un fichier échoue. Le filtre
+   du dossier et de ses sous-dossiers, même si un fichier échoue. Comme dans
+   **Folders**, le runner traite les fichiers de chaque dossier avant de
+   descendre dans ses sous-dossiers. Le filtre
    limite les deux modes d'exécution aux fichiers correspondants. Si une
    requête correspond, son fichier entier est joué pour préserver les captures.
    Replier un dossier ou masquer les fichiers dans **View** ne change pas
@@ -191,7 +200,7 @@ Windows. Ce contrôle ne teste pas le pilote graphique.
    en fondu et s'efface après au moins 500 ms, sans retarder la réponse.
    Les badges et le bandeau de réponse affichent le résultat en blanc
    sur fond vert bouteille (**Passed**) ou bordeaux (**Failed**). Dans le runner,
-   un trait de la même couleur précède le badge de chaque fichier terminé.
+   un trait de la même couleur précède chaque badge **Passed** ou **Failed**.
    **Stop**, à côté de
    **Run** ou **Send**, annule tous les fichiers en cours et en attente
    de l'onglet actif uniquement. Pour modifier le fichier sur disque,
@@ -326,8 +335,9 @@ Lorsqu'un fichier ou dossier est supprimé en dehors de Hurl UI, il reste
 visible, même s'il n'avait pas d'onglet ouvert. Les fichiers et dossiers
 mémorisés qui ne sont plus à leur emplacement
 apparaissent barrés à leur place dans l'arborescence, dans l'ordre habituel.
-Au survol, l'infobulle indique le chemin attendu et
-une croix permet de retirer la référence sans rien supprimer sur le disque.
+Une pastille jaune pulse à gauche de leur icône. Survoler la pastille ou
+le nom barré affiche le chemin attendu. La croix qui apparaît au survol du
+nom permet de retirer la référence sans rien supprimer sur le disque.
 Le même principe s'applique aux fichiers de variables : tant qu'ils manquent,
 ils ne sont pas utilisés. Les requêtes dont le numéro n'existe plus ne sont
 pas rouvertes. Les saisies non appliquées et les résultats de recherche ne
@@ -367,13 +377,26 @@ options héritées peuvent changer dans le nouveau dossier.
 
 **Folder run** affiche les fichiers sélectionnés par le filtre à l'état
 **Ready**, avec leurs méthodes HTTP sous chaque nom de fichier, même si
-**Show requests** est désactivé. Au survol d'une ligne de requête, l'icône
-**Open request in tab** apparaît à droite du nom. Elle ouvre la requête
-dans un onglet dédié ou réactive son onglet existant,
-sans la lancer ni changer la sélection du runner. Cliquer sur **Run** pour démarrer.
+**Show requests** est désactivé. Au survol, utiliser **Open file in tab** ou
+**Open request in tab** à droite du nom pour ouvrir le fichier ou la requête
+dans un onglet dédié ou réactiver son onglet existant, sans lancer d'exécution
+ni changer la sélection du runner. Cliquer sur **Run** pour démarrer.
 Modifier le filtre ne change ni l'exécution en cours ni ses résultats :
 le nouveau filtre s'applique au prochain lancement.
 La vue affiche la progression, les réussites, les échecs et la durée écoulée.
+Un fichier terminé avec succès sans aucune requête exécutée reçoit le badge
+gris **(no entry)**. Son compteur est distinct de **passed** et **failed**.
+Le panneau **Response** conserve le résultat fourni par Hurl.
+
+La gomme d'une ligne efface uniquement les résultats de ce fichier. Il revient
+à l'état **Ready** avec ses requêtes. Si sa réponse était affichée, **Response**
+se vide ; sinon, la réponse sélectionnée reste visible.
+
+Si un fichier du dernier lancement a disparu, son nom est barré dans
+**Folder run**. Ses requêtes et réponses restent consultables, même si le
+dossier entier a disparu. La gomme sur sa ligne retire uniquement ce fichier
+du rapport enregistré et vide **Response** si sa réponse était affichée.
+La croix dans **Folders** et la gomme du runner sont indépendantes.
 
 Chaque lancement ouvre **Response → Pretty body**. Le sous-onglet choisi
 ensuite reste sélectionné en passant d'une méthode ou d'un fichier à l'autre,
@@ -474,8 +497,9 @@ variables des fichiers sélectionnés, ou le début d'une méthode, d'un en-têt
 ou d'une option dans `[Options]`. Dans `[Captures]` et `[Asserts]`, la
 complétion propose aussi les expressions Hurl, et dans `[Asserts]`, les
 opérateurs. Les suggestions sont locales et
-n'affichent pas les valeurs des variables. Utiliser les flèches et `Entrée`
-pour accepter une suggestion, `Échap` pour fermer la liste.
+n'affichent pas les valeurs des variables. Utiliser les flèches haut et bas
+pour choisir une suggestion, `Tab` ou `Entrée` pour l'accepter et `Échap`
+pour fermer la liste. Hors de la liste, `Tab` conserve son rôle d'indentation.
 
 Pour consulter l'aide, laisser la souris sur un élément du fichier pendant
 environ une demi-seconde, puis cliquer sur **?**. Par exemple, survoler `201`
@@ -489,6 +513,14 @@ l'ouverture, à l'enregistrement et après 400 ms sans saisie. Le texte
 est transmis sur l'entrée standard, sans exécution HTTP.
 Le client affiche la première erreur et souligne sa position quand `hurlfmt`
 l'indique. Si l'outil manque, un message signale que le texte n'a pas été vérifié.
+
+À gauche de **Undo** et **Redo**, deux boutons sont propres à la vue fichier :
+
+- **Format file** (pinceau) lance `hurlfmt --in-place` sur une copie temporaire,
+  puis enregistre le résultat si le fichier n'a pas changé entre-temps. Un seul
+  **Undo** annule le formatage. La vérification automatique ne reformate pas le texte.
+- **Show whitespace** (¶) affiche ou masque les espaces (`·`), les tabulations
+  (`>`) et les fins de ligne (`↵`) en gris discret, sans modifier le fichier.
 
 ### Raccourcis
 

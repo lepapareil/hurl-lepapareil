@@ -18,7 +18,8 @@ use gpui_kit::component::button::{
 use gpui_kit::component::command::{Command, CommandItem, CommandState};
 use gpui_kit::component::dialog::{Cancel, Confirm, DialogEntrance, DialogFooter};
 use gpui_kit::component::input::{
-    Editor, GutterColumn, Input, InputHitArea, Redo, Textarea, TextareaState, Undo,
+    Editor, Enter, GutterColumn, IndentInline, Input, InputHitArea, Redo, RopeExt, Textarea,
+    TextareaState, Undo,
 };
 use gpui_kit::component::label::Label;
 use gpui_kit::component::list::ListItem;
@@ -37,9 +38,9 @@ use gpui_kit::prelude::{
 };
 use gpui_kit::{
     Action, Anchor, Animation, AnimationExt, App, AppContext, BoxShadow, ClickEvent, ClipboardItem,
-    Context, Div, ElementId, EntityId, Focusable, FontWeight, Hsla, IntoElement, MouseButton,
-    MouseMoveEvent, Pixels, Point, Render, SharedString, StyledImage, Window, canvas, div, img,
-    point, px, relative, rgb, uniform_list,
+    ContentMask, Context, Div, ElementId, EntityId, Focusable, FontWeight, Hsla, IntoElement,
+    MouseButton, MouseMoveEvent, Pixels, Point, Render, SharedString, StyledImage, TextAlign,
+    Window, canvas, div, img, point, px, relative, rgb, uniform_list,
 };
 use hurlui_core::{
     collection,
@@ -55,6 +56,7 @@ const EMPTY_FOLDER_HINT: &str =
     "Add at least one .hurl file to this folder or a subfolder to run it.";
 const FOLDER_ROW_HEIGHT: Pixels = px(36.);
 const FOLDER_OPEN_SIZE: Pixels = px(20.);
+const FILE_STATUS_WIDTH: Pixels = px(76.);
 const FRAME_INSET: Pixels = px(5.);
 const TAB_NAV_WIDTH: Pixels = px(56.);
 
@@ -300,6 +302,40 @@ fn run_button(id: impl Into<ElementId>, label: &'static str, cx: &App) -> Button
         .size_full()
 }
 
+fn status_dot(color: Hsla) -> Div {
+    div().size(px(9.)).rounded_full().bg(color)
+}
+
+fn tab_dot(color: Hsla, pulse: bool, cx: &App) -> impl IntoElement + use<> {
+    let dot = status_dot(color);
+    let duration = cx.theme().motion.duration_slow * 5;
+    if pulse && !duration.is_zero() {
+        dot.with_animation(
+            "status-pulse",
+            Animation::new(duration)
+                .repeat()
+                .with_easing(gpui_kit::bounce(gpui_kit::ease_in_out)),
+            |dot, progress| dot.opacity(1. - 0.6 * progress),
+        )
+        .into_any_element()
+    } else {
+        dot.into_any_element()
+    }
+}
+
+fn missing_dot(i: usize, hint: String, opacity: f32, cx: &App) -> impl IntoElement + use<> {
+    div()
+        .id(("missing-dot", i))
+        .test_support()
+        .size(TREE_INDENT)
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(status_dot(cx.theme().yellow_light.opacity(opacity)))
+        .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+}
+
 #[derive(Default)]
 struct StatusState {
     hovered: bool,
@@ -319,20 +355,7 @@ fn tab_status(
         BadgeTone::Failure
     };
     let state = w.use_keyed_state(("status-hover", i), cx, |_, _| StatusState::default());
-    let dot = div().size(px(9.)).rounded_full().bg(tone.color(cx));
-    let duration = cx.theme().motion.duration_slow * 5;
-    let dot = if state.read(cx).hovered && !duration.is_zero() {
-        dot.with_animation(
-            "status-pulse",
-            Animation::new(duration)
-                .repeat()
-                .with_easing(gpui_kit::bounce(gpui_kit::ease_in_out)),
-            |dot, progress| dot.opacity(1. - 0.6 * progress),
-        )
-        .into_any_element()
-    } else {
-        dot.into_any_element()
-    };
+    let dot = tab_dot(tone.color(cx), state.read(cx).hovered, cx);
     const HOLD_MS: u64 = 500;
     let tooltip = format!("{hint}. Hold for {HOLD_MS} ms to clear results.");
     let hover = state.clone();
@@ -569,6 +592,69 @@ fn gutter_actions(
     .inset_0()
 }
 
+fn whitespace_marks(code: &editor::Code) -> impl IntoElement + use<> {
+    let code = code.clone();
+    canvas(
+        move |bounds, _, cx| {
+            let state = code.read(cx);
+            let rows = state.visible_row_range()?;
+            let mut viewport = state.input_bounds().intersect(&bounds);
+            let gutter = state.text_origin_offset().unwrap_or_default();
+            viewport.origin.x += gutter;
+            viewport.size.width -= gutter;
+            let text = state.text();
+            let start = text.line_start_offset(rows.start);
+            let end = text.line_start_offset(rows.end);
+            let mut marks = Vec::new();
+            for (i, byte) in text.slice(start..end).bytes().enumerate() {
+                let mark = match byte {
+                    b' ' => 0,
+                    b'\t' => 1,
+                    b'\n' => 2,
+                    _ => continue,
+                };
+                // Use the editor's layout so wraps, tabs and multi-byte characters stay aligned.
+                let offset = start + i;
+                if let Some(at) = state.range_to_bounds(&(offset..offset))
+                    && at.left() >= viewport.left()
+                    && at.left() < viewport.right()
+                {
+                    marks.push((mark, at));
+                }
+            }
+            Some((viewport, marks))
+        },
+        |_, layout, w, cx| {
+            let Some((viewport, marks)) = layout else {
+                return;
+            };
+            let mut style = w.text_style();
+            style.font_family = cx.theme().mono_font_family.clone();
+            style.color = cx.theme().muted_foreground.opacity(0.48);
+            let system = w.text_system();
+            let size = cx.theme().mono_font_size;
+            let cell = system.layout_width(system.resolve_font(&style.font()), size, ' ');
+            let glyphs = ["·", ">", "↵"].map(|mark| {
+                system.shape_line(mark.into(), size * 0.85, &[style.to_run(mark.len())], None)
+            });
+            w.with_content_mask(Some(ContentMask { bounds: viewport }), |w| {
+                for (index, at) in marks {
+                    let mark = &glyphs[index];
+                    let origin = at.origin + point((cell - mark.width) / 2., px(0.));
+                    if let Err(error) =
+                        mark.paint(origin, at.size.height, TextAlign::Left, None, w, cx)
+                    {
+                        eprintln!("Cannot draw whitespace: {error}");
+                        break;
+                    }
+                }
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
 fn longest_line(source: &str, tab_size: usize, w: &Window, cx: &App) -> Pixels {
     let mut style = w.text_style();
     style.font_family = cx.theme().mono_font_family.clone();
@@ -676,7 +762,7 @@ fn method_badge(method: &str, cx: &App) -> Div {
 
 fn file_status(index: usize, status: &'static str, tone: BadgeTone, cx: &App) -> Div {
     line()
-        .w(px(64.))
+        .w(FILE_STATUS_WIDTH)
         .flex_none()
         .gap_2()
         .when(tone.is_result(), |d| {
@@ -1740,7 +1826,7 @@ fn output(ui: &Workspace, tab: &super::Tab, cx: &Cx) -> Div {
     let results = &tab.results;
     let running = tab.running.is_some();
     let mut panel = column().size_full().p_3();
-    if results.reports.is_empty() {
+    let Some(selected) = results.selected else {
         return panel
             .items_center()
             .justify_center()
@@ -1759,13 +1845,15 @@ fn output(ui: &Workspace, tab: &super::Tab, cx: &Cx) -> Div {
             )
             .child(if running {
                 "Waiting for response"
+            } else if !results.reports.is_empty() {
+                "Select a file to see its results"
             } else if matches!(tab.document, Document::Runner) {
                 "Run the folder to see results"
             } else {
                 "Send a request to see the response"
             });
-    }
-    let report = &results.reports[&results.selected];
+    };
+    let report = &results.reports[&selected];
     let (outcome, tone) = if results.selected_entry.is_some() && report["cancelled"] != true {
         if results.failed() {
             ("Failed", BadgeTone::Failure)
@@ -1854,9 +1942,9 @@ fn output(ui: &Workspace, tab: &super::Tab, cx: &Cx) -> Div {
                 div()
                     .flex_1()
                     .truncate()
-                    .child(results.files[results.selected].clone()),
+                    .child(results.files[selected].clone()),
             )
-            .child(format!("{}/{}", results.selected + 1, results.files.len()));
+            .child(format!("{}/{}", selected + 1, results.files.len()));
         for (name, forward, icon) in [
             ("Previous", false, IconName::ChevronLeft),
             ("Next", true, IconName::ChevronRight),
@@ -1864,14 +1952,15 @@ fn output(ui: &Workspace, tab: &super::Tab, cx: &Cx) -> Div {
             files = files.child(
                 tool(name, icon, name, cx, move |ui, w, cx| {
                     let r = &mut ui.tabs[ui.active].results;
+                    let selected = r.selected.ok_or("Select a result first")?;
                     let next = if forward {
                         r.reports
-                            .range(r.selected + 1..)
+                            .range(selected + 1..)
                             .next()
                             .or_else(|| r.reports.first_key_value())
                     } else {
                         r.reports
-                            .range(..r.selected)
+                            .range(..selected)
                             .next_back()
                             .or_else(|| r.reports.last_key_value())
                     };
@@ -2126,14 +2215,18 @@ fn output(ui: &Workspace, tab: &super::Tab, cx: &Cx) -> Div {
                 .flex_1()
                 .min_h(px(80.))
                 .child(editor)
-                .when(!results.test_lines.is_empty(), |d| {
-                    d.child(gutter_actions(
-                        state,
-                        results.test_lines.clone(),
-                        GutterAction::Assertion,
-                        cx,
-                    ))
-                }),
+                .when(
+                    !results.test_lines.is_empty()
+                        && (results.files.is_empty() || !ui.runner_file_missing(tab, selected)),
+                    |d| {
+                        d.child(gutter_actions(
+                            state,
+                            results.test_lines.clone(),
+                            GutterAction::Assertion,
+                            cx,
+                        ))
+                    },
+                ),
         );
     }
     panel
@@ -2636,7 +2729,7 @@ impl Workspace {
         }
     }
 
-    fn tree_title(&self, row: &Row, i: usize, open: bool, cx: &Cx) -> Div {
+    fn tree_title(&self, row: &Row, i: usize, open: bool, empty: bool, cx: &Cx) -> Div {
         let path = row.path.clone();
         let target = row.clone();
         let run = run_button(
@@ -2722,25 +2815,13 @@ impl Workspace {
             };
             object_icon(symbol, cx).id(("tree-icon", i)).test_support()
         };
-        let leading = if row.target == Target::Folder && self.empty_folder(&row.root, &row.path) {
-            let duration = cx.theme().motion.duration_slow * 6;
-            let icon = icon
-                .rounded_sm()
-                .bg(rgb(0xfacc15).opacity(0.8))
+        let leading = if empty {
+            let progress = self.pulse_progress(cx.theme().motion.duration_slow * 6, cx);
+            icon.rounded_sm()
+                .bg(rgb(0xfacc15).opacity(0.8 - 0.55 * progress))
                 .aria_label(EMPTY_FOLDER_HINT)
-                .tooltip(|w, cx| Tooltip::new(EMPTY_FOLDER_HINT).build(w, cx));
-            if duration.is_zero() {
-                icon.into_any_element()
-            } else {
-                icon.with_animation(
-                    ("empty-folder", i),
-                    Animation::new(duration)
-                        .repeat()
-                        .with_easing(gpui_kit::bounce(gpui_kit::ease_in_out)),
-                    |icon, progress| icon.bg(rgb(0xfacc15).opacity(0.8 - 0.55 * progress)),
-                )
+                .tooltip(|w, cx| Tooltip::new(EMPTY_FOLDER_HINT).build(w, cx))
                 .into_any_element()
-            }
         } else {
             div()
                 .relative()
@@ -2932,6 +3013,30 @@ impl Workspace {
         }
     }
 
+    fn pulse_progress(&self, duration: std::time::Duration, cx: &App) -> f32 {
+        if duration.is_zero() {
+            return 0.;
+        }
+        let Some(start) = self.pulse_start else {
+            return 0.;
+        };
+        let elapsed = cx.background_executor().now().duration_since(start);
+        gpui_kit::bounce(gpui_kit::ease_in_out)(elapsed.div_duration_f32(duration).fract())
+    }
+
+    fn schedule_pulse(&mut self, delay_ms: u64, w: &mut Window, cx: &mut Cx) {
+        let delay = cx
+            .background_executor()
+            .timer(std::time::Duration::from_millis(delay_ms));
+        self.pulse_frame = Some(cx.spawn_in(w, async move |this, cx| {
+            delay.await;
+            let _ = this.update_in(cx, |ui, w, _| {
+                ui.pulse_frame = None;
+                w.refresh();
+            });
+        }));
+    }
+
     fn sidebar(&self, width: Pixels, cx: &mut Cx) -> Div {
         let filtering = matches!(self.file_filter, FileFilter::Matching(_));
         let workspace = cx.entity();
@@ -3102,14 +3207,36 @@ impl Workspace {
                 uniform_list(
                     "files",
                     self.rows.len(),
-                    cx.processor(move |ui, range: std::ops::Range<usize>, _, cx| {
+                    cx.processor(move |ui, range: std::ops::Range<usize>, w, cx| {
                         range
                             .map(|i| {
                                 let row = &ui.rows[i];
+                                let empty = !row.missing
+                                    && row.target == Target::Folder
+                                    && ui.empty_folder(&row.root, &row.path);
+                                // Share one low-rate repaint across visible warnings, yielding to typing.
+                                if (row.missing || empty)
+                                    && !cx.theme().motion.duration_slow.is_zero()
+                                {
+                                    ui.pulse_start
+                                        .get_or_insert_with(|| cx.background_executor().now());
+                                    if ui.pulse_frame.is_none() && w.is_window_active() {
+                                        ui.schedule_pulse(50, w, cx);
+                                    }
+                                }
+                                let row = &ui.rows[i];
                                 if row.missing {
+                                    let opacity = 1.
+                                        - 0.6
+                                            * ui.pulse_progress(
+                                                cx.theme().motion.duration_slow * 5,
+                                                cx,
+                                            );
                                     let row = row.clone();
                                     let label = row.text.clone();
-                                    let symbol = if row.target == Target::Folder {
+                                    let folder = row.target == Target::Folder;
+                                    let hint = missing_hint(&row.path, folder);
+                                    let symbol = if folder {
                                         IconName::Folder
                                     } else {
                                         IconName::FileText
@@ -3121,21 +3248,18 @@ impl Workspace {
                                         .w_full()
                                         .h(px(30.))
                                         .pl(px(6.)
-                                            + (indent_step * row.depth as f32).min(max_indent)
-                                            + TREE_INDENT)
+                                            + (indent_step * row.depth as f32).min(max_indent))
                                         .pr(px(17.))
                                         .flex()
                                         .items_center()
-                                        .gap_1()
-                                        .child(object_icon(symbol, cx))
+                                        .gap_0()
+                                        .child(missing_dot(i, hint.clone(), opacity, cx))
+                                        .child(object_icon(symbol, cx).mr_1())
                                         .child(
                                             missing_item(
                                                 ("forget-item", i),
                                                 label,
-                                                missing_hint(
-                                                    &row.path,
-                                                    row.target == Target::Folder,
-                                                ),
+                                                hint,
                                                 cx,
                                                 cx.listener(move |ui, _, w, cx| {
                                                     cx.stop_propagation();
@@ -3157,7 +3281,7 @@ impl Workspace {
                                 });
                                 let open = filtering || row.expanded(&ui.settings);
                                 let expandable = row.target == Target::Folder
-                                    || (row.target == Target::File && ui.settings.show_requests);
+                                    || (row.has_requests && ui.settings.show_requests);
                                 let label = if let Some(method) = &row.method {
                                     format!("{method} {}", row.text)
                                 } else {
@@ -3228,7 +3352,21 @@ impl Workspace {
                                     })
                                     .group("tree-row")
                                     .when(row.target == Target::File && !expandable, |d| {
-                                        d.child(div().w(TREE_INDENT).flex_none())
+                                        d.child(div().w(TREE_INDENT).flex_none().when(
+                                            ui.settings.show_requests,
+                                            |d| {
+                                                d.child(
+                                                    div()
+                                                        .id(("no-requests", i))
+                                                        .test_support()
+                                                        .aria_label("No requests")
+                                                        .flex()
+                                                        .justify_center()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(Icon::new(IconName::Minus).xsmall()),
+                                                )
+                                            },
+                                        ))
                                     })
                                     .when(expandable, |d| {
                                         let chevron = if open {
@@ -3256,7 +3394,7 @@ impl Workspace {
                                                 })),
                                         )
                                     })
-                                    .child(ui.tree_title(row, i, open, cx))
+                                    .child(ui.tree_title(row, i, open, empty, cx))
                                     .when(
                                         row.depth > 0 && !matches!(row.target, Target::Entry(_)),
                                         |d| {
@@ -3315,6 +3453,38 @@ impl Workspace {
             )
     }
 
+    fn folder_open(file: usize, request: Option<(usize, usize)>, cx: &Cx) -> Div {
+        let (group, id, label) = if let Some((row, _)) = request {
+            ("folder-method", ("folder-open", row), "Open request in tab")
+        } else {
+            (
+                "folder-file",
+                ("folder-open-file", file),
+                "Open file in tab",
+            )
+        };
+        div()
+            .flex_none()
+            .invisible()
+            .group_hover(group, |d| d.visible())
+            .child(
+                tool(id, IconName::Maximize2, label, cx, move |ui, w, cx| {
+                    cx.stop_propagation();
+                    let tab = &ui.tabs[ui.active];
+                    let path = std::path::Path::new(&tab.path).join(&tab.results.files[file]);
+                    let path = path.to_string_lossy();
+                    let target = match request {
+                        Some((_, index)) => Row::request(&tab.root, &path, index),
+                        None => Row::file(&tab.root, &path),
+                    };
+                    ui.select(target, w, cx);
+                    Ok(())
+                })
+                .xsmall()
+                .size(FOLDER_OPEN_SIZE),
+            )
+    }
+
     fn folder_method(
         &self,
         row: usize,
@@ -3322,29 +3492,13 @@ impl Workspace {
         request: &results::FolderRequest,
         cx: &Cx,
     ) -> impl IntoElement {
-        let results = &self.tabs[self.active].results;
-        let selected = results.selected == file
+        let tab = &self.tabs[self.active];
+        let results = &tab.results;
+        let selected = results.selected == Some(file)
             && request.exchange.is_some_and(|(entry, call)| {
                 results.selected_entry == Some(entry) && results.call == call
             });
         let label = request.label.clone();
-        let index = request.index;
-        let open = tool(
-            ("folder-open", row),
-            IconName::Maximize2,
-            "Open request in tab",
-            cx,
-            move |ui, w, cx| {
-                cx.stop_propagation();
-                let tab = &ui.tabs[ui.active];
-                let path = std::path::Path::new(&tab.path).join(&tab.results.files[file]);
-                let target = Row::request(&tab.root, &path.to_string_lossy(), index);
-                ui.select(target, w, cx);
-                Ok(())
-            },
-        )
-        .xsmall()
-        .size(FOLDER_OPEN_SIZE);
         line()
             .id(("folder-method", row))
             .group("folder-method")
@@ -3372,13 +3526,9 @@ impl Workspace {
                             .text_xs()
                             .child(label.clone()),
                     )
-                    .child(
-                        div()
-                            .flex_none()
-                            .invisible()
-                            .group_hover("folder-method", |d| d.visible())
-                            .child(open),
-                    ),
+                    .when(!self.runner_file_missing(tab, file), |d| {
+                        d.child(Self::folder_open(file, Some((row, request.index)), cx))
+                    }),
             )
             .tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx))
             .when_some(request.exchange, |d, exchange| {
@@ -3439,6 +3589,11 @@ impl Workspace {
                         },
                         cx,
                     ))
+                    .child(badge(
+                        format!("{} no entry", results.no_entry),
+                        BadgeTone::Muted,
+                        cx,
+                    ))
                     .child(div().flex_1())
                     .child(div().text_xs().child(format!("{} ms", results.duration_ms))),
             )
@@ -3454,6 +3609,7 @@ impl Workspace {
                         [
                             (results.passed, results::success_green()),
                             (results.failed, results::failure_red()),
+                            (results.no_entry, cx.theme().muted_foreground),
                         ]
                         .map(|(count, color)| {
                             div()
@@ -3481,9 +3637,14 @@ impl Workspace {
                                 }
                                 let path = &results.files[i];
                                 let report = results.reports.get(&i);
+                                let missing = ui.runner_file_missing(tab, i);
                                 let muted = cx.theme().muted_foreground;
                                 let (status, tone) = if let Some(report) = report {
-                                    (results::outcome(report), outcome_tone(report))
+                                    if results::no_entry(report) {
+                                        ("(no entry)", BadgeTone::Muted)
+                                    } else {
+                                        (results::outcome(report), outcome_tone(report))
+                                    }
                                 } else if let Some(run) = &tab.running
                                     && run.active.contains_key(&i)
                                 {
@@ -3493,13 +3654,16 @@ impl Workspace {
                                     )
                                 } else if tab.running.as_ref().is_some_and(|run| !run.stopping) {
                                     ("Queued", BadgeTone::Muted)
-                                } else if tab.running.is_none() && results.reports.is_empty() {
+                                } else if tab.running.is_none()
+                                    && (results.reports.is_empty()
+                                        || results.cleared.contains(path))
+                                {
                                     ("Ready", BadgeTone::Muted)
                                 } else {
                                     ("Skipped", BadgeTone::Muted)
                                 };
                                 let selected = report.is_some()
-                                    && results.selected == i
+                                    && results.selected == Some(i)
                                     && results.selected_entry.is_none();
                                 line()
                                     .h(FOLDER_ROW_HEIGHT)
@@ -3508,12 +3672,43 @@ impl Workspace {
                                     .gap_2()
                                     .rounded_md()
                                     .id(("folder-file", i))
+                                    .group("folder-file")
                                     .test_support()
                                     .aria_label(format!("{path}: {status}"))
                                     .aria_selected(selected)
                                     .when(selected, |d| d.bg(cx.theme().ring.opacity(0.14)))
                                     .child(file_status(i, status, tone, cx))
-                                    .child(div().flex_1().truncate().child(path.clone()))
+                                    .child(
+                                        line()
+                                            .flex_1()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .id(("runner-path", i))
+                                                    .test_support()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .when(missing, |d| {
+                                                        let full_path =
+                                                            std::path::Path::new(&tab.path)
+                                                                .join(path);
+                                                        let hint = missing_hint(
+                                                            &full_path.to_string_lossy(),
+                                                            false,
+                                                        );
+                                                        d.line_through().text_color(muted).tooltip(
+                                                            move |w, cx| {
+                                                                Tooltip::new(hint.clone())
+                                                                    .build(w, cx)
+                                                            },
+                                                        )
+                                                    })
+                                                    .child(path.clone()),
+                                            )
+                                            .when(!missing, |d| {
+                                                d.child(Self::folder_open(i, None, cx))
+                                            }),
+                                    )
                                     .when_some(report, |d, report| {
                                         d.child(
                                             div()
@@ -3529,6 +3724,23 @@ impl Workspace {
                                                 ui.tabs[ui.active].results.select_report(i, w, cx);
                                                 cx.notify();
                                             }),
+                                        )
+                                    })
+                                    .when(report.is_some() || missing, |d| {
+                                        d.child(
+                                            tool(
+                                                ("clear-folder-file", i),
+                                                IconName::Eraser,
+                                                "Clear this file's results",
+                                                cx,
+                                                move |ui, _, cx| {
+                                                    cx.stop_propagation();
+                                                    ui.clear_runner_file(i)
+                                                },
+                                            )
+                                            .xsmall()
+                                            .size(FOLDER_OPEN_SIZE)
+                                            .disable_if(ui.quitting || tab.running.is_some()),
                                         )
                                     })
                                     .into_any_element()
@@ -3663,7 +3875,10 @@ impl Workspace {
                         }),
                 );
         };
-        if let Some(target) = self.missing_target(tab) {
+        let missing = self.missing_target(tab);
+        if let Some(target) = missing
+            && !(matches!(tab.document, Document::Runner) && !tab.results.reports.is_empty())
+        {
             return column()
                 .flex_1()
                 .p_3()
@@ -3726,6 +3941,34 @@ impl Workspace {
                 ),
             );
         }
+        if matches!(tab.document, Document::File(_)) {
+            tools = tools
+                .child(
+                    tool(
+                        "format-file",
+                        IconName::Paintbrush,
+                        "Format file (hurlfmt --in-place)",
+                        cx,
+                        Workspace::format_file,
+                    )
+                    .disable_if(running || self.quitting || tab.formatting.is_some()),
+                )
+                .child(
+                    tool(
+                        "show-whitespace",
+                        IconName::Pilcrow,
+                        "Show whitespace",
+                        cx,
+                        |ui, _, _| {
+                            let tab = &mut ui.tabs[ui.active];
+                            tab.show_whitespace = !tab.show_whitespace;
+                            Ok(())
+                        },
+                    )
+                    .toggled(tab.show_whitespace)
+                    .selected(tab.show_whitespace),
+                );
+        }
         if tab.edit_key().is_some() {
             for (id, icon, label, redo) in [
                 ("undo", IconName::Undo2, "Undo", false),
@@ -3755,8 +3998,9 @@ impl Workspace {
             );
         }
         if runnable {
-            let empty =
-                matches!(tab.document, Document::Runner) && self.empty_folder(&tab.root, &tab.path);
+            let empty = missing.is_some()
+                || (matches!(tab.document, Document::Runner)
+                    && self.empty_folder(&tab.root, &tab.path));
             if empty && !running {
                 tools = tools.child(
                     div()
@@ -3890,6 +4134,22 @@ impl Workspace {
                         .relative()
                         .id("raw-editor")
                         .test_support()
+                        .capture_action({
+                            let state = state.clone();
+                            move |_: &IndentInline, w, cx| {
+                                if state.read(cx).completion_menu_state().open {
+                                    let enter = Enter {
+                                        secondary: false,
+                                        shift: false,
+                                    };
+                                    if state.update(cx, |s, cx| {
+                                        s.route_overlay_action(Box::new(enter), w, cx)
+                                    }) {
+                                        cx.stop_propagation();
+                                    }
+                                }
+                            }
+                        })
                         .on_mouse_move(cx.listener(Workspace::hover_file))
                         .capture_any_mouse_down(cx.listener(
                             |ui, event: &gpui_kit::MouseDownEvent, _, cx| {
@@ -3920,6 +4180,7 @@ impl Workspace {
                                 .aria_label("Hurl file")
                                 .h(relative(1.)),
                         )
+                        .when(tab.show_whitespace, |d| d.child(whitespace_marks(state)))
                         .child(gutter_actions(
                             state,
                             index.methods.clone(),
@@ -4907,7 +5168,10 @@ impl Render for Workspace {
             .text_color(cx.theme().foreground)
             .text_sm()
             .track_focus(&self.focus)
-            .capture_key_down(cx.listener(|ui, event: &gpui_kit::KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(|ui, event: &gpui_kit::KeyDownEvent, w, cx| {
+                if ui.pulse_frame.is_some() {
+                    ui.schedule_pulse(200, w, cx);
+                }
                 ui.clear_file_help(cx);
                 if event.keystroke.key == "escape"
                     && (ui.folder_menu.is_some() || ui.folder_press.is_some())
